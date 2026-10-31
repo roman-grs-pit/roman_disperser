@@ -1211,8 +1211,9 @@ def process_pointing(
                 f"{c['galaxies']} galaxies")
 
         # Poisson sample on GPU (negative/NaN rates set to 0, see draw_isim)
+        sca_key = sca_keys.get(sca_num)
         isim, key_data, n_neg_model, _ = draw_isim(
-            output, exptime, sca_keys.get(sca_num), sca=sca_num)
+            output, exptime, sca_key, sca=sca_num)
         if n_neg_model:
             log(f"    NOTE: {n_neg_model} MODEL pixels < 0 set to 0 for the "
                 f"Poisson draw (MODEL itself is unchanged)")
@@ -1242,7 +1243,8 @@ def process_pointing(
         write_fits(output_np, isim_np, fits_path,
                    pointing_ra, pointing_dec, pointing_pa, sca_num,
                    exptime, key_data, seed,
-                   extra_headers=extra_headers)
+                   extra_headers=extra_headers,
+                   poisson=sca_key is not None)
         t_fits = time.time() - t0
         t0 = time.time()
         write_png(output_np, png_path)
