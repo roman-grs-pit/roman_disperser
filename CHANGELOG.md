@@ -60,6 +60,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is re-made. The old L2 is removed only right before romanisim is launched,
   so a `--dry-run` or an input with a header or bandpass error never deletes
   it.
+- **Importing the package no longer starts JAX, and PSF-cache workers are
+  spawned.** `sersic.py` built two JAX arrays at import, which initialised
+  the JAX backend (on a GPU node: preallocating GPU memory) as soon as
+  `roman_disperser` was imported. They are kept as NumPy now.
+  `generate_all_psf_caches` starts its workers with `spawn` instead of the
+  Linux default `fork`, which is unsafe with a multithreaded JAX runtime or
+  a CUDA context in the parent, and keeps the workers' JAX on the CPU.
+
 ### Added
 - **FITS header cards that say what the products contain**, so ISIM is not
   mistaken for a full-noise image once it travels without romanisim.
