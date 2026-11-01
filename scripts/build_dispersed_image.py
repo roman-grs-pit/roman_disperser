@@ -102,6 +102,8 @@ from roman_disperser.pipeline import (
     load_sensitivities,
     make_batched_star_fori, disperse_batched_stars,
     make_batched_galaxy_fori, disperse_batched_sersic_galaxies,
+    parse_order_mag_limits, order_mag_limits_by_order,
+    apply_order_mag_limits, flux_to_ab_mag,
     write_fits, fits_product_problem, write_png, write_mosaic_png, write_mosaic_from_directory,
     get_code_version, get_git_sha, make_sca_keys, draw_isim,
 )
@@ -689,6 +691,7 @@ def setup_pipeline(
     galaxy_batch_size=100,
     galaxy_npix=30,
     source_cuts=None,
+    order_mag_limits=None,
     verbose=True,
 ):
     """One-time setup: load model, catalog, optical payloads, sensitivities.
@@ -719,6 +722,14 @@ def setup_pipeline(
     source_cuts : list of dict, optional
         Declarative row selection applied right after loading the catalog
         (see ``_CUT_OPS``). None keeps every row.
+    order_mag_limits : dict, optional
+        Per-order brightness cut ``{order: AB mag}`` on the F158 column
+        (maggies, for stars and galaxies alike): in a limited order only
+        sources with F158 AB mag <= limit are dispersed (non-positive or NaN
+        flux is cut). Orders left out are not cut; None cuts nothing. Applied
+        per SCA after the on-detector selection; recorded as ``ORDMAG<o>``
+        header cards, ``order_mag_limits`` in the meta YAML and the skipped
+        counts in ``source_counts``. Meant for the faint grism orders 0 and 2.
     verbose : bool
         Print progress information.
 
@@ -770,6 +781,12 @@ def setup_pipeline(
     n_wavelength = len(wavelengths_um)
     log(f"Wavelength grid: {element.lam_min}-{element.lam_max} um, "
         f"{dlam_angstroms:.1f} A spacing, {n_wavelength} samples")
+    order_mag_limits = order_mag_limits_by_order(order_mag_limits,
+                                                 element.orders)
+    if order_mag_limits:
+        log("Per-order brightness cut (F158 AB mag <= limit): "
+            + ", ".join(f"order {o}: {m:g}"
+                        for o, m in order_mag_limits.items()))
 
     # -- Load full star SED array (trimmed) ----------------------------------
     log("Loading star SED templates...")
@@ -848,6 +865,7 @@ def setup_pipeline(
         "galaxy_batch_size": galaxy_batch_size,
         "galaxy_npix": galaxy_npix,
         "galaxy_npix_os": galaxy_npix_os,
+        "order_mag_limits": order_mag_limits,
         "oversample": oversample,
         "psf_geometry": psf_geometry,
         "n_catalog_rows": n_catalog_rows,
@@ -890,18 +908,60 @@ def _manifest_rows(sca_num, orders, order_masks_sel, cone_indices,
     return chunks
 
 
-def _kept_sca_records(sca_num, optical_payloads, element, xfpa, yfpa,
-                      is_star, meta_cone, meta_cone_reset):
-    """Source counts and manifest rows of an SCA whose FITS is kept.
+def _select_sca_sources(optical_payloads, xfpa, yfpa, element,
+                        order_mag_limits=None, mag_cone=None):
+    """Per-order on-detector selection of one SCA, then the brightness cut.
 
-    Same selection and SCA coordinates as the render path in
-    ``process_pointing``, without rendering.
+    Shared by the render path (``select_and_load`` in ``process_pointing``)
+    and ``_kept_sca_records``, so a kept SCA's records use the same sources.
+    ``order_mag_limits`` ({order: AB mag}) ANDs ``mag_cone <= limit`` into
+    the limited orders' masks; a source cut from every order leaves
+    ``any_mask``.
+
+    Returns ``order_masks, any_mask, mag_skipped``; ``mag_skipped`` is None
+    without a cut (or with no source on the detector), else
+    {order: bool [N]} of the sources the cut removed.
     """
-    counts = {order: {"stars": 0, "galaxies": 0} for order in element.orders}
     order_masks, any_mask = select_sources_per_order(
         optical_payloads, xfpa, yfpa,
         element.orders, element.lam_min, element.lam_max,
     )
+    mag_skipped = None
+    if order_mag_limits and np.asarray(any_mask).any():
+        order_masks, mag_skipped = apply_order_mag_limits(
+            order_masks, mag_cone, order_mag_limits)
+        any_mask = np.zeros(len(mag_cone), dtype=bool)
+        for order in element.orders:
+            any_mask |= order_masks[order]
+    return order_masks, any_mask, mag_skipped
+
+
+def _add_mag_cut_counts(counts, mag_skipped, order_mag_limits, is_star,
+                        is_galaxy):
+    """Add ``stars_mag_cut`` / ``galaxies_mag_cut`` to each limited order."""
+    if mag_skipped is None:
+        return
+    for order in order_mag_limits:
+        sk = mag_skipped[order]
+        counts[order]["stars_mag_cut"] = int((sk & is_star).sum())
+        counts[order]["galaxies_mag_cut"] = int((sk & is_galaxy).sum())
+
+
+def _kept_sca_records(sca_num, optical_payloads, element, xfpa, yfpa,
+                      is_star, meta_cone, meta_cone_reset,
+                      order_mag_limits=None, mag_cone=None):
+    """Source counts and manifest rows of an SCA whose FITS is kept.
+
+    Same selection (including any per-order brightness cut) and SCA
+    coordinates as the render path in ``process_pointing``, without
+    rendering.
+    """
+    counts = {order: {"stars": 0, "galaxies": 0} for order in element.orders}
+    order_masks, any_mask, mag_skipped = _select_sca_sources(
+        optical_payloads, xfpa, yfpa, element, order_mag_limits, mag_cone)
+    is_galaxy = (meta_cone_reset["type"] == "SER").values
+    _add_mag_cut_counts(counts, mag_skipped, order_mag_limits, is_star,
+                        is_galaxy)
     any_mask_np = np.asarray(any_mask)
     if not any_mask_np.any():
         return counts, []
@@ -909,7 +969,7 @@ def _kept_sca_records(sca_num, optical_payloads, element, xfpa, yfpa,
         optical_payloads["1"], xfpa[any_mask], yfpa[any_mask],
     )
     is_star_sel = is_star[any_mask_np]
-    is_galaxy_sel = (meta_cone_reset["type"] == "SER").values[any_mask_np]
+    is_galaxy_sel = is_galaxy[any_mask_np]
     order_masks_sel = {
         order: np.asarray(order_masks[order])[any_mask_np]
         for order in element.orders
@@ -1009,6 +1069,8 @@ def process_pointing(
                      "Optical-model delivery file"),
         "SRCCUTN": (len(pipeline["source_cuts"]),
                     "Number of source_cuts rules applied"),
+        **{f"ORDMAG{o}": (m, f"F158 AB mag limit, order {o}")
+           for o, m in pipeline.get("order_mag_limits", {}).items()},
         **{f"SRCCUT{i + 1}": (describe_source_cut(r)[:68], "source_cuts rule")
            for i, r in enumerate(pipeline["source_cuts"])},
         **(extra_headers or {}),
@@ -1068,6 +1130,12 @@ def process_pointing(
     else:
         xfpa = jnp.array([], dtype=jnp.float32)
         yfpa = jnp.array([], dtype=jnp.float32)
+
+    # Per-source F158 AB magnitude for the per-order brightness cut
+    order_mag_limits = pipeline.get("order_mag_limits") or {}
+    mag_cone = None
+    if order_mag_limits:
+        mag_cone = flux_to_ab_mag(meta_cone_reset["F158"].values)
 
     # -- Step 3: Load star SEDs into CPU memory ------------------------------
     # Galaxy SEDs are loaded per-SCA below to avoid holding all cone galaxies
@@ -1142,13 +1210,15 @@ def process_pointing(
                 load_sca_psf_payloads, render_scas[i])
 
     def select_and_load(sca_num):
-        """Source selection and the galaxy-SED read of one SCA. Runs in a
-        background thread one rendered SCA ahead, so the SED read (~3-4 s per
-        dense SCA) overlaps the previous SCA's GPU work."""
+        """Source selection (with the per-order brightness cut) and the
+        galaxy-SED read of one SCA. Runs in a background thread one rendered
+        SCA ahead, so the SED read (~3-4 s per dense SCA) overlaps the
+        previous SCA's GPU work. The cut comes before the SED read, so only
+        the galaxies that are rendered are read."""
         t0 = time.time()
-        order_masks, any_mask = select_sources_per_order(
+        order_masks, any_mask, mag_skipped = _select_sca_sources(
             pipeline["sca_data"][sca_num]["optical_payloads"], xfpa, yfpa,
-            element.orders, element.lam_min, element.lam_max,
+            element, order_mag_limits, mag_cone,
         )
         n_any = int(any_mask.sum())
         t_select = time.time() - t0
@@ -1163,7 +1233,7 @@ def process_pointing(
                     pipeline["wl_mask"])
                 t_sed = time.time() - t1
         return dict(order_masks=order_masks, any_mask=any_mask, n_any=n_any,
-                    t_select=t_select,
+                    mag_skipped=mag_skipped, t_select=t_select,
                     galaxy_spectra=spectra, t_sed=t_sed)
 
     sel_prefetch = ThreadPoolExecutor(max_workers=1)
@@ -1210,6 +1280,7 @@ def process_pointing(
             source_counts[sca_num], rows = _kept_sca_records(
                 sca_num, sd["optical_payloads"], element, xfpa, yfpa,
                 is_star, meta_cone, meta_cone_reset,
+                order_mag_limits, mag_cone,
             )
             manifest_rows.extend(rows)
             continue
@@ -1291,6 +1362,16 @@ def process_pointing(
 
         sca_counts = {order: {"stars": 0, "galaxies": 0} for order in element.orders}
         source_counts[sca_num] = sca_counts
+
+        # Per-order brightness cut (applied in select_and_load).
+        if sel["mag_skipped"] is not None:
+            _add_mag_cut_counts(sca_counts, sel["mag_skipped"],
+                                order_mag_limits, is_star, is_galaxy)
+            for order in order_mag_limits:
+                log(f"    Order {order}: brightness cut F158 <= "
+                    f"{order_mag_limits[order]:g} skips "
+                    f"{sca_counts[order]['stars_mag_cut']} stars, "
+                    f"{sca_counts[order]['galaxies_mag_cut']} galaxies")
 
         # Disperse sources
         output = jnp.zeros(
@@ -1574,6 +1655,7 @@ def process_pointing(
         "star_batch_size": pipeline["star_batch_size"],
         "galaxy_batch_size": pipeline["galaxy_batch_size"],
         "galaxy_npix": pipeline["galaxy_npix"],
+        "order_mag_limits": dict(pipeline.get("order_mag_limits") or {}),
         "oversample": pipeline["oversample"],
         "catalog_rows": pipeline["n_catalog_rows"],
         "source_cuts": pipeline["source_cuts"],
@@ -1621,6 +1703,7 @@ def build_dispersed_image(
     galaxy_batch_size=100,
     galaxy_npix=30,
     source_cuts=None,
+    order_mag_limits=None,
     verbose=True,
     force=False,
 ):
@@ -1654,6 +1737,8 @@ def build_dispersed_image(
         Sersic image size in native pixels (default: 30).
     source_cuts : list of dict, optional
         Declarative row selection (see ``_CUT_OPS``); None keeps every row.
+    order_mag_limits : dict, optional
+        Per-order F158 brightness cut, see ``setup_pipeline``.
     verbose : bool
         Print progress information (default: True).
     force : bool
@@ -1687,6 +1772,7 @@ def build_dispersed_image(
         galaxy_batch_size=galaxy_batch_size,
         galaxy_npix=galaxy_npix,
         source_cuts=source_cuts,
+        order_mag_limits=order_mag_limits,
         verbose=verbose,
     )
 
@@ -1791,6 +1877,14 @@ galaxy_batch_size: 100
 # Sersic image size in native pixels.  Oversampled size = galaxy_npix * oversample.
 # 30 native pixels = 120 oversampled pixels at 4x oversampling.
 galaxy_npix: 30
+
+# -- Per-order brightness cut (optional) ---------------------------------------
+# Disperse a source in a listed order only if its F158 AB magnitude (catalog
+# column F158, maggies; stars and galaxies) is <= the limit. Orders left out
+# are not cut. Grism orders 0 and 2 carry ~0.4 % and ~0.2 % of the order-1
+# flux, so faint sources add light there far below the noise. Recorded as
+# ORDMAG<o> header cards and in the meta YAML (with the skipped counts).
+# order_mag_limits: {"0": 24, "2": 24}
 
 # -- Source cuts (optional) ----------------------------------------------------
 # Declarative row selection applied right after loading the catalog, so one
@@ -2085,7 +2179,7 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
         "sensitivity_dir", "optical_model", "optical_model_version",
         "psf_cache_dir", "cone_radius", "star_batch_size",
         "galaxy_batch_size", "galaxy_npix", "source_cuts",
-        "output_prefix", "cache_dir",
+        "output_prefix", "cache_dir", "order_mag_limits",
     }
     unknown = sorted(set(cfg) - known_keys)
     if unknown:
@@ -2184,6 +2278,7 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
         galaxy_batch_size=cfg.get("galaxy_batch_size", 100),
         galaxy_npix=cfg.get("galaxy_npix", 30),
         source_cuts=cfg.get("source_cuts"),
+        order_mag_limits=cfg.get("order_mag_limits"),
         verbose=verbose,
     )
 
@@ -2332,6 +2427,12 @@ def main():
                         help="Galaxies per JIT batch (default: 100)")
     parser.add_argument("--galaxy-npix", type=int, default=30,
                         help="Sersic image size in native pixels (default: 30)")
+    parser.add_argument("--order-mag-limits", type=parse_order_mag_limits,
+                        default=None,
+                        help="Per-order brightness cut on F158 AB mag, e.g. "
+                             "0:24,2:24: in those orders only sources with "
+                             "F158 <= limit are dispersed (quick mode; "
+                             "default: none)")
     parser.add_argument("--seed", type=int, default=None,
                         help="RNG seed (required for quick mode)")
     parser.add_argument("--exptime", type=float, default=190.22,
@@ -2440,6 +2541,7 @@ def main():
         star_batch_size=args.star_batch_size,
         galaxy_batch_size=args.galaxy_batch_size,
         galaxy_npix=args.galaxy_npix,
+        order_mag_limits=args.order_mag_limits,
         verbose=not args.quiet,
         force=args.force,
     )
