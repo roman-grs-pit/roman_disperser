@@ -76,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fpa_to_sca` label map without distortion, about 36-190 px from where
   order-1 light lands, and not an imaging-mode position either.
   Documentation only; the manifest values are unchanged.
+- **No more silent PSF cache regeneration.** When a PSF cache is missing or
+  invalid, `psf_model.get_or_make_psf_payload` now gives a `RuntimeWarning`
+  naming the file before it generates a new grid with the local STPSF (before,
+  only a `print` behind `verbose`). With the new environment variable
+  `ROMAN_DISPERSER_REQUIRE_PSF_CACHE` set, it raises `FileNotFoundError`
+  instead, for runs that must use the vendored caches. `force_regenerate=True`
+  works as before, without a warning.
 
 ## [0.16.0] - 2026-10-27
 
