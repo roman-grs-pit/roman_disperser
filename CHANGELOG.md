@@ -60,6 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is re-made. The old L2 is removed only right before romanisim is launched,
   so a `--dry-run` or an input with a header or bandpass error never deletes
   it.
+### Added
+- **FITS header cards that say what the products contain**, so ISIM is not
+  mistaken for a full-noise image once it travels without romanisim.
+  Primary header: `BKGINCL = F` (no sky/zodi background) and `DETEFF = F`
+  (no dark, read noise, IPC, cosmic rays or non-linearity). `BUNIT` on
+  MODEL (`counts/s`) and ISIM (`counts`), in the units of the SENSITIVITY
+  tables. `NOISE` on ISIM: `'POISSON-SRC'` for the Poisson draw of the
+  source counts, `'NONE'` when `process_pointing` has no `pointing_key` and
+  ISIM is the noiseless MODEL*exptime (new `write_fits(..., poisson=False)`,
+  default `True`). No pixel values change.
 
 ## [0.16.0] - 2026-10-27
 
