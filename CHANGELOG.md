@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `half_light_radius < 0`, and any negative `sed_index` (NumPy indexing
   wrapped it around to another star template). Stars are not checked for
   morphology, which they don't use.
+- **Sensitivity tables are checked before interpolating.**
+  `pipeline.load_sensitivities` now raises a `ValueError` naming the file if a
+  table has non-finite values, wavelengths that are not strictly increasing,
+  or does not cover the requested wavelength grid (before, `np.interp`
+  extended a short table flat beyond its end). The interpolation uses
+  `left=right=0`. Stricter: a table narrower than the grid now stops the run.
+  The shipped grism and prism tables pass, and the curves are bit-identical.
 
 ## [0.16.0] - 2026-10-27
 
