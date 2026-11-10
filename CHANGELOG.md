@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so compiled programs kept going to the default directory. They now also
   update `jax_compilation_cache_dir` and reset the cache. `--cache-dir` on
   the command line still wins. Matters on GPU, where compiles are slow.
+- **`wrap_with_romanisim.py` re-wraps stale L2 files.** An existing L2 is
+  skipped only if it is at least as new as its disperser FITS; otherwise it
+  is re-made. The old L2 is removed only right before romanisim is launched,
+  so a `--dry-run` or an input with a header or bandpass error never deletes
+  it.
 
 ## [0.16.0] - 2026-10-27
 
