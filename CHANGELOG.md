@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing `pointing_key` (noiseless ISIM) give a `RuntimeWarning`. ISIM
   changes only in those pixels (-1 before, 0 now); the golden frames are
   unaffected.
+- **Unknown batch-config keys are an error.** A misspelled key (say
+  `psf_cache_directory`) used to fall back to the default silently.
+  `run_batch` now raises a `ValueError` naming the unknown keys and listing
+  the known ones. The deprecated `batch_size` is still accepted. New config
+  keys must be added to the list in `run_batch`.
 
 ## [0.16.0] - 2026-10-27
 
