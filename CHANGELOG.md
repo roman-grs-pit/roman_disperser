@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extended a short table flat beyond its end). The interpolation uses
   `left=right=0`. Stricter: a table narrower than the grid now stops the run.
   The shipped grism and prism tables pass, and the curves are bit-identical.
+- **Repeated pointings are refused.** Two pointing-table rows with the same
+  (PLAN, PASS, SEGMENT, OBSERVATION, VISIT, EXPOSURE) share an output
+  directory and an RNG key, so the second silently overwrote the first.
+  `run_batch` now raises a `ValueError` listing the repeated tuples, before
+  any rendering. Only rows of the active element count; tables without
+  repeats run as before.
 
 ## [0.16.0] - 2026-10-27
 
