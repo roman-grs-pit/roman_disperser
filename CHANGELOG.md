@@ -44,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drawn from `["PSF", "SER"]`; otherwise `validate_source_cuts` raises a
   `ValueError`. A lower-case or misspelled type matched no rows, so the cut
   silently did nothing ("removes 0"). Cuts without `types` are unchanged.
+- **`--force` re-renders SCAs whose FITS already exist.** `run_batch` did not
+  pass `force` to `process_pointing`, which skipped every SCA with a FITS on
+  disk, so a forced run rewrote the meta YAML but kept the old images.
+  `process_pointing` takes a `force` argument (default `False`, unchanged
+  for library callers); with it, an existing SCA FITS is deleted and
+  rendered again.
 
 ## [0.16.0] - 2026-10-27
 
