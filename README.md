@@ -51,6 +51,10 @@ pixi run hydrate                  # fetch vendored reference data (~6.5 GB)
 pytest -q tests -m "not slow"
 ```
 
+**STPSF for PSF caches.** The caches are made with official STPSF 2.3.1 and the `stpsf-data-2.3.0`
+package (see `INSTALL.md`). Generation checks the optical-plane order, the stpsf-data version and the
+SCA-to-STPSF offset, and records them in each cache.
+
 ## Quick Start
 
 ```python
