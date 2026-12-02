@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run_batch` now raises a `ValueError` listing the repeated tuples, before
   any rendering. Only rows of the active element count; tables without
   repeats run as before.
+- **Source-cut `types` are validated.** `types`, if given, must be a list
+  drawn from `["PSF", "SER"]`; otherwise `validate_source_cuts` raises a
+  `ValueError`. A lower-case or misspelled type matched no rows, so the cut
+  silently did nothing ("removes 0"). Cuts without `types` are unchanged.
 
 ## [0.16.0] - 2026-10-27
 
