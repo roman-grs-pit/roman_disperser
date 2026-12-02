@@ -51,6 +51,16 @@ pixi run hydrate                  # fetch vendored reference data (~6.5 GB)
 pytest -q tests -m "not slow"
 ```
 
+**STPSF for PSF caches.** Official STPSF 2.3.1 can generate the caches: generation checks the optical-plane
+order, the stpsf-data version and the SCA-to-STPSF offset, not which STPSF copy is installed. The caches of
+the XMM-LSS 36-pointing run (2026-11-23, commit 1633031) were made instead with the STPSF fork
+[`svonhausegger/stpsf`](https://github.com/svonhausegger/stpsf) branch `svh/newrd` (f25c21d): 2.3.1 plus
+fixes not yet upstream (filter change resetting the field position, Z1-3 zeroed in the stored table,
+Zernike jumps at the field-point hull edge, OVERDIST taken by index, Zernike cache memory, SI_WFE). For the
+default node grid these should change the caches by about 1e-10 at most; this is not yet tested. To use the
+fork, install `stpsf==2.3.1` from PyPI and put the fork's clone first on `PYTHONPATH`. An editable install of
+the fork labels itself 2.3.2.devN, so its caches get a different filename and runs never find them.
+
 ## Quick Start
 
 ```python
