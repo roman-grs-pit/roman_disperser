@@ -70,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source counts, `'NONE'` when `process_pointing` has no `pointing_key` and
   ISIM is the noiseless MODEL*exptime (new `write_fits(..., poisson=False)`,
   default `True`). No pixel values change.
+- **Manifest `xsca`/`ysca` documentation** (`docs/grism_pipeline.md` and the
+  comment in `build_dispersed_image.py`): they were described as the
+  "undispersed" SCA position. They are the nominal position from the linear
+  `fpa_to_sca` label map without distortion, about 36-190 px from where
+  order-1 light lands, and not an imaging-mode position either.
+  Documentation only; the manifest values are unchanged.
 
 ## [0.16.0] - 2026-10-27
 
