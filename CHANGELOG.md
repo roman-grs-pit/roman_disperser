@@ -137,6 +137,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MODEL / ISIM device buffers are released before the next SCA loads its
   PSFs. Outputs are unchanged. Quick mode's `build_dispersed_image()` now
   returns the MODEL as a NumPy array.
+- **Less host time per SCA in `build_dispersed_image.py`.** The source
+  manifest is built column-wise instead of one pandas row at a time (156 s
+  -> 0.4 s for a dense 18-SCA pointing). While an SCA runs on the GPU, a
+  background thread loads the next rendered SCA's PSF caches, selects its
+  sources and reads its galaxy SEDs, and each SCA's FITS and PNG are
+  written in another background thread (joined, with any error raised,
+  before the mosaic, manifest and meta YAML). SCAs kept on resume load
+  nothing. Galaxy SEDs are decoded with one thread (zarr's and Blosc's
+  default pools took every core and slowed the thread feeding the GPU).
+  `validate_catalog` uses boolean masks instead of DataFrame copies and
+  checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
 - **API change: `pipeline.run_star_batch` and `run_galaxy_batch` donate
