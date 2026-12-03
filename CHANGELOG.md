@@ -130,6 +130,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source and order on CPU (SCA 5), stars unchanged. The output is
   bit-identical: the padded samples carried zero flux
   (`tests/test_star_disperser.py::TestDepositChunkPadding`).
+- **Less memory held across SCAs** (`build_dispersed_image.process_pointing`):
+  the per-SCA MODEL is returned as a host (NumPy) array, the same object the
+  mosaic uses, instead of a device array kept per SCA, and batch mode
+  (`return_outputs=False`, new) keeps none. Each SCA's PSF payloads and its
+  MODEL / ISIM device buffers are released before the next SCA loads its
+  PSFs. Outputs are unchanged. Quick mode's `build_dispersed_image()` now
+  returns the MODEL as a NumPy array.
 
 ### Changed
 - **API change: `pipeline.run_star_batch` and `run_galaxy_batch` donate
