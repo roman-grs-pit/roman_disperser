@@ -444,6 +444,38 @@ def trim_wavelength_grid(wavelengths, element):
 _GALAXY_SED_VALUE_LIMIT = 1e-12
 
 
+def check_psf_payloads(psf_payloads, expected=None, detector=""):
+    """Require one PSF grid geometry for every order (and SCA) of a run.
+
+    ``expected`` is ``(psf_grid.shape, oversample)`` of the run's first PSF
+    payload (``setup_pipeline`` records it as ``pipeline["psf_geometry"]``);
+    None takes the first payload in ``psf_payloads``. The run relies on it:
+    the galaxy stamp size (``galaxy_npix * oversample``) and the warmup
+    shapes are fixed from the first payload, and one compiled program per
+    order serves every SCA only while the shapes agree. A cache with another
+    stamp size, node count or wavelength grid (e.g. regenerated with a
+    different STPSF version or FOV) would otherwise recompile per SCA and
+    silently change the FFT size of the galaxy convolution.
+
+    Returns the geometry; raises ValueError naming the offending payload.
+    """
+    for order, payload in psf_payloads.items():
+        geometry = (tuple(int(n) for n in payload["psf_grid"].shape),
+                    int(payload["oversample"]))
+        if expected is None:
+            expected = geometry
+        elif geometry != expected:
+            raise ValueError(
+                f"PSF payload for {detector or 'this SCA'} order {order} has "
+                f"psf_grid shape {geometry[0]}, oversample {geometry[1]}; the "
+                f"run was set up with shape {expected[0]}, oversample "
+                f"{expected[1]}. All PSF caches of one run must share the "
+                f"grid geometry (stamp size, spatial nodes, wavelengths, "
+                f"oversampling): regenerate the odd cache with the same "
+                f"settings or run it separately.")
+    return expected
+
+
 def sim_array_key(sim):
     """Zarr key of the galaxy-SED array for one ``sim`` metadata value.
 
@@ -702,6 +734,7 @@ def setup_pipeline(
         cache_dir=str(psf_cache_dir), verbose=False,
     )
     oversample = int(first_psf["oversample"])
+    psf_geometry = check_psf_payloads({"1": first_psf})
     galaxy_npix_os = galaxy_npix * oversample
     log(f"  PSF oversample: {oversample}x, "
         f"galaxy image: {galaxy_npix}px native = {galaxy_npix_os}px oversampled")
@@ -750,6 +783,7 @@ def setup_pipeline(
         "galaxy_npix": galaxy_npix,
         "galaxy_npix_os": galaxy_npix_os,
         "oversample": oversample,
+        "psf_geometry": psf_geometry,
         "n_catalog_rows": n_catalog_rows,
         "source_cuts": source_cuts_summary,
         "timings": timings,
@@ -1044,6 +1078,7 @@ def process_pointing(
                 )
             psf_payloads[order] = payloads_by_filter[fname]
 
+        check_psf_payloads(psf_payloads, pipeline.get("psf_geometry"), detector_name)
         star_fori_fns = {}
         galaxy_fori_fns = {}
         for order in element.orders:
@@ -1728,6 +1763,7 @@ def run_warmup(config_path, verbose=True, worker_index=None, num_workers=None):
         cache_dir=str(psf_cache_dir), verbose=False,
     )
     oversample = int(first_psf["oversample"])
+    psf_geometry = check_psf_payloads({"1": first_psf})
     galaxy_npix_os = galaxy_npix * oversample
 
     t_total = time.time()
@@ -1761,6 +1797,7 @@ def run_warmup(config_path, verbose=True, worker_index=None, num_workers=None):
         )
 
         # Build dispersers and JIT-compile
+        check_psf_payloads(psf_payloads, psf_geometry, detector_name)
         star_fori_fns = {}
         galaxy_fori_fns = {}
         for order in element.orders:

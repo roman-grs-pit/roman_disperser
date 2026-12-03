@@ -67,6 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `generate_all_psf_caches` starts its workers with `spawn` instead of the
   Linux default `fork`, which is unsafe with a multithreaded JAX runtime or
   a CUDA context in the parent, and keeps the workers' JAX on the CPU.
+- **Fewer recompiles off the production path, and one PSF grid geometry
+  per run.** The factory dispersers (`make_star_disperser`,
+  `make_galaxy_disperser`) cast scalar positions to float32 arrays, so
+  Python float, `np.float32`, `np.float64` and `jnp.float32` positions
+  share one compile (3 compiles before, 1 now). PSF payload `wavelengths` /
+  `wl_grid` / `spatial_x` / `spatial_y` are float32 explicitly, so with
+  `jax_enable_x64` on the payload is no longer mixed precision. The driver
+  checks that every PSF payload of a run has the grid geometry (`psf_grid`
+  shape, oversampling) of the first one (`check_psf_payloads`,
+  `pipeline["psf_geometry"]`) and raises a ValueError naming the payload,
+  instead of recompiling per SCA with a different galaxy FFT size. Output
+  of the production path is unchanged. New `tests/test_recompiles.py`.
 
 ### Added
 - **FITS header cards that say what the products contain**, so ISIM is not
