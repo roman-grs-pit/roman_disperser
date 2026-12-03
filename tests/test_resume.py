@@ -3,14 +3,20 @@
 ``process_pointing`` and quick mode skip an existing product only if it is
 complete (``pipeline.fits_product_problem``); ``write_fits`` writes through a
 ``.part`` file so an interrupted write never leaves a truncated product.
+``run_batch`` takes a pointing as finished only once its meta YAML (written
+last) exists, and resumes one without it; an SCA kept on resume still goes
+into the source manifest and the meta YAML.
 """
 
 import os
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
+import yaml
 from astropy.io import fits
+from astropy.table import Table
 
 from roman_disperser.pipeline import fits_product_problem, write_fits
 from tests.test_force_rerender import (  # noqa: F401
@@ -122,3 +128,99 @@ class TestQuickModeResume:
         with pytest.warns(RuntimeWarning, match="incomplete"):
             with pytest.raises(_Rendered):
                 self._run(bdi, path)
+
+
+class TestRunBatchResume:
+    """run_batch skips a pointing only once its meta YAML exists."""
+
+    ROW = {"PLAN": 1, "PASS": 1, "SEGMENT": 1, "OBSERVATION": 1,
+           "VISIT": 1, "EXPOSURE": 1, "RA": 10.0, "DEC": -20.0,
+           "PA": 30.0, "EXPOSURE_TIME": 190.22, "MA_TABLE_NUMBER": 1036}
+
+    def _run(self, bdi, tmp_path, monkeypatch, meta_prefix=None, cfg=None):
+        """Run a one-pointing batch whose directory exists, with a meta YAML
+        named with ``meta_prefix`` (none if None); return the
+        process_pointing calls."""
+        cfg = {"output_dir": str(tmp_path / "out"), "seed": 1, "scas": [5],
+               **(cfg or {})}
+        cfg_path = tmp_path / "config.yaml"
+        cfg_path.write_text(yaml.safe_dump(cfg))
+        pointings = tmp_path / "pointings.ecsv"
+        Table(rows=[self.ROW]).write(pointings, format="ascii.ecsv")
+        name = bdi._pointing_dir_name("pointings", self.ROW)
+        (tmp_path / "out" / name).mkdir(parents=True)
+        if meta_prefix is not None:
+            (tmp_path / "out" / name / f"{meta_prefix}_{name}_meta.yaml"
+             ).write_text("{}")
+        calls = []
+        monkeypatch.setattr(bdi, "setup_pipeline", lambda *a, **k: {
+            "timings": {"setup_total": 0.0}})
+        monkeypatch.setattr(bdi, "process_pointing",
+                            lambda *a, **k: calls.append(k))
+        bdi.run_batch(str(cfg_path), str(pointings), verbose=False)
+        return calls
+
+    def test_finished_pointing_skipped(self, bdi, tmp_path, monkeypatch):
+        assert self._run(bdi, tmp_path, monkeypatch, "grism") == []
+
+    def test_interrupted_pointing_resumed(self, bdi, tmp_path, monkeypatch):
+        calls = self._run(bdi, tmp_path, monkeypatch)
+        assert len(calls) == 1
+        assert not calls[0].get("force")      # complete SCAs are kept
+
+    def test_output_prefix(self, bdi, tmp_path, monkeypatch):
+        """The meta YAML is looked for under the configured prefix."""
+        assert self._run(bdi, tmp_path, monkeypatch, "custom",
+                         {"output_prefix": "custom"}) == []
+
+    def test_other_prefix_not_finished(self, bdi, tmp_path, monkeypatch):
+        calls = self._run(bdi, tmp_path, monkeypatch, "grism",
+                          {"output_prefix": "custom"})
+        assert len(calls) == 1
+
+
+class TestKeptScaRecords:
+    """An SCA kept on resume still has its sources in the manifest and its
+    counts in the meta YAML. Selection and SCA coordinates are stubbed:
+    galaxy 0 is on the detector in order 1, galaxy 1 in orders 0 and 1,
+    galaxy 2 nowhere."""
+
+    def _pipeline(self):
+        pipe = _pipeline()
+        pipe["meta"] = pd.DataFrame({
+            "ra": [0.0, 0.001, 0.002], "dec": [0.0, 0.001, 0.002],
+            "type": ["SER"] * 3, "flux_scale": [1.0, 2.0, 3.0],
+            "F158": [20.0, 21.0, 22.0],
+        }, index=[10, 11, 12])
+        pipe["n_catalog_rows"] = 3
+        pipe["sca_data"] = {5: {"optical_payloads": {"1": None}}}
+        return pipe
+
+    def test_kept_sca_in_manifest_and_meta(self, bdi, no_render, tmp_path,
+                                           monkeypatch):
+        def select(payloads, xfpa, yfpa, orders, wl_min, wl_max):
+            masks = {o: np.zeros(3, bool) for o in orders}
+            masks["1"][[0, 1]] = True
+            masks["0"][1] = True
+            return masks, masks["0"] | masks["1"]
+
+        monkeypatch.setattr(bdi, "select_sources_per_order", select)
+        monkeypatch.setattr(bdi.omj, "fpa_to_sca",
+                            lambda payload, x, y: (np.asarray(x) * 0 + 1.5,
+                                                   np.asarray(y) * 0 + 2.5))
+        out = tmp_path / "pointing"
+        _existing_fits(out)
+        bdi.process_pointing(self._pipeline(), 0.0, 0.0, 0.0, out,
+                             verbose=False)
+
+        prefix = f"grism_{out.name}"
+        man = pd.read_parquet(out / f"{prefix}_sources.parquet")
+        got = sorted(zip(man["catalog_index"], man["order"], man["sca"]))
+        assert got == [(10, "1", 5), (11, "0", 5), (11, "1", 5)]
+        assert set(man["xsca"]) == {1.5} and set(man["ysca"]) == {2.5}
+        meta = yaml.safe_load((out / f"{prefix}_meta.yaml").read_text())
+        counts = meta["source_counts"]["SCA5"]
+        assert counts["1"] == {"stars": 0, "galaxies": 2}
+        assert counts["0"] == {"stars": 0, "galaxies": 1}
+        assert counts["2"] == {"stars": 0, "galaxies": 0}
+        assert not list(out.glob("*.part"))

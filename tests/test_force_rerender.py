@@ -59,7 +59,7 @@ def _pipeline():
                               "type": np.array([], str)}),
         "element": elements.get_element("grism"),
         "sca_list": [5],
-        "sca_data": {5: {}},
+        "sca_data": {5: {"optical_payloads": {}}},
         "star_batch_size": 1, "galaxy_batch_size": 1, "galaxy_npix": 1,
         "galaxy_npix_os": 1, "oversample": 1,
         "optical_model_file": "test", "source_cuts": [],
@@ -109,9 +109,11 @@ class TestRunBatchForce:
                "VISIT": 1, "EXPOSURE": 1, "RA": 10.0, "DEC": -20.0,
                "PA": 30.0, "EXPOSURE_TIME": 190.22, "MA_TABLE_NUMBER": 1036}
         Table(rows=[row]).write(pointings, format="ascii.ecsv")
-        # The pointing was rendered before: its directory exists.
-        (tmp_path / "out" / bdi._pointing_dir_name("pointings", row)).mkdir(
-            parents=True)
+        # The pointing was rendered before: its directory and meta YAML
+        # (written last, marking it finished) exist.
+        name = bdi._pointing_dir_name("pointings", row)
+        (tmp_path / "out" / name).mkdir(parents=True)
+        (tmp_path / "out" / name / f"grism_{name}_meta.yaml").write_text("{}")
 
         calls = []
         monkeypatch.setattr(bdi, "setup_pipeline", lambda *a, **k: {
