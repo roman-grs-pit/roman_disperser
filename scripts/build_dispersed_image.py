@@ -76,6 +76,22 @@ import numpy as np
 import pyarrow.parquet as pq
 import zarr
 
+# Galaxy SEDs are decoded in a background thread while the main thread feeds
+# the GPU (process_pointing prefetches the next SCA). Blosc's own pool (8
+# threads, ignoring the Slurm CPU allocation) and zarr's default decode pool
+# would take every core and starve that main thread: galaxies ran ~7 % slower
+# on a 4-vCPU L40S node. One decode thread is enough to read the next SCA's
+# SEDs (~5 s) well inside the current SCA's GPU time (~40 s).
+try:
+    zarr.config.set({"threading.max_workers": 1})
+except AttributeError:  # zarr 2 has no config; it decodes in the caller
+    pass
+try:
+    from numcodecs import blosc as _blosc
+    _blosc.set_nthreads(1)
+except ImportError:  # numcodecs without the Blosc extension
+    pass
+
 from roman_disperser import (
     elements, galaxy_disperser, psf_model, sersic, star_disperser,
 )
@@ -324,22 +340,29 @@ def validate_catalog(meta, store, wavelengths, element):
         arr = meta[col].values
         if np.any(~np.isfinite(arr.astype(float))):
             raise ValueError(f"NaN or Inf found in column '{col}'")
-    gal = meta[meta["type"] == "SER"]
+    # Boolean masks and column arrays rather than meta[...] row copies: the
+    # full catalog is ~16 M rows, and each DataFrame copy cost seconds.
+    is_ser = (meta["type"] == "SER").to_numpy()
+    is_psf = (meta["type"] == "PSF").to_numpy()
+    n_gal = int(is_ser.sum())
+
+    def gcol(col):
+        return meta[col].to_numpy()[is_ser]
+
     for col in ["n", "half_light_radius", "pa", "ba"]:
-        if np.any(~np.isfinite(gal[col].values.astype(float))):
+        if np.any(~np.isfinite(gcol(col).astype(float))):
             raise ValueError(f"NaN or Inf in galaxy column '{col}'")
-    if len(gal) and (np.any(gal["n"].values <= 0)
-                     or np.any(gal["ba"].values <= 0)
-                     or np.any(gal["half_light_radius"].values < 0)):
+    if n_gal and (np.any(gcol("n") <= 0)
+                  or np.any(gcol("ba") <= 0)
+                  or np.any(gcol("half_light_radius") < 0)):
         raise ValueError("Galaxy morphology out of range (n<=0, ba<=0 or r_e<0)")
     if np.any(meta["sed_index"].values < 0):
         raise ValueError("Negative sed_index found")
 
     # sed_index bounds for stars
-    stars = meta[meta["type"] == "PSF"]
-    if len(stars) > 0:
+    if is_psf.any():
         star_seds = store["star_seds"]
-        max_star_idx = int(stars["sed_index"].max())
+        max_star_idx = int(meta["sed_index"].to_numpy()[is_psf].max())
         if max_star_idx >= star_seds.shape[0]:
             raise ValueError(
                 f"Star sed_index {max_star_idx} exceeds star_seds size "
@@ -347,8 +370,7 @@ def validate_catalog(meta, store, wavelengths, element):
             )
 
     # Galaxy SED array existence (sim partitions, or HEALPix pixels)
-    galaxies = meta[meta["type"] == "SER"]
-    if len(galaxies) > 0:
+    if n_gal > 0:
         layout = galaxy_sed_layout(store)
         if layout == "healpix":
             missing = [c for c in ("hp_uniq", "hp_row") if c not in meta.columns]
@@ -357,20 +379,32 @@ def validate_catalog(meta, store, wavelengths, element):
                     f"galaxy_seds layout is 'healpix' but metadata lacks "
                     f"{missing}; use the metadata.parquet written with the store")
         group_col, array_key, _ = _GALAXY_SED_LAYOUTS[layout]
-        for val in galaxies[group_col].unique():
-            key = array_key(val)
-            if key not in store:
+
+        def array_width(key):
+            # One open per array (the metadata read); None if it is missing.
+            try:
+                return store[key].shape[1]
+            except KeyError:
+                return None
+
+        import pandas as pd
+        keys = [array_key(v) for v in pd.unique(gcol(group_col))]
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            widths = list(pool.map(array_width, keys))
+        for key, width in zip(keys, widths):   # first problem in key order
+            if width is None:
                 raise ValueError(f"Missing Zarr array for partition: {key}")
-            if store[key].shape[1] != n_wl:
+            if width != n_wl:
                 raise ValueError(
-                    f"{key} has {store[key].shape[1]} wavelength bins but the "
+                    f"{key} has {width} wavelength bins but the "
                     f"catalog wavelength grid has {n_wl}. All SED arrays must "
                     f"share the 'wavelengths' grid (see data/catalogs/README.md)."
                 )
 
     # Morphology warnings
-    if len(galaxies) > 0:
-        large = galaxies["half_light_radius"] > 1.0
+    if n_gal > 0:
+        large = gcol("half_light_radius") > 1.0
         if large.any():
             n_large = int(large.sum())
             print(f"  WARNING: {n_large} galaxies have half_light_radius > 1 arcsec")
@@ -517,7 +551,47 @@ def galaxy_sed_layout(store):
     return layout
 
 
-def load_galaxy_seds(store, galaxy_meta, wl_mask):
+def _place_group_seds(spectra, galaxy_meta, group, seds_trimmed,
+                      bad_galaxies):
+    """Scrub one group's trimmed SEDs and place them, scaled, into
+    ``spectra`` at the group's rows of ``galaxy_meta``."""
+    scales = group["flux_scale"].values.astype(np.float32)
+
+    # Scrub catalog SED corruption: zero any non-finite or out-of-range
+    # bins. Only flagged bins are zeroed; the rest of the SED is preserved.
+    # Reported by (sim, sed_index), the source-template identity, which
+    # both layouts carry in the metadata.
+    bad_mask = ~np.isfinite(seds_trimmed) | (
+        np.abs(seds_trimmed) > _GALAXY_SED_VALUE_LIMIT
+    )
+    if bad_mask.any():
+        sims = group["sim"].values
+        sed_idx = group["sed_index"].values
+        for j in range(len(group)):
+            row_bad = bad_mask[j]
+            if row_bad.any():
+                bad_galaxies.append((
+                    sims[j], int(sed_idx[j]), int(row_bad.sum()),
+                    float(np.abs(seds_trimmed[j, row_bad]).max()),
+                ))
+        seds_trimmed = np.where(bad_mask, 0.0, seds_trimmed)
+
+    # Scale and place into output array (preserving original row order)
+    iloc_positions = [galaxy_meta.index.get_loc(idx) for idx in group.index]
+    for j, pos in enumerate(iloc_positions):
+        spectra[pos] = seds_trimmed[j] * scales[j]
+
+
+def _n_cpus():
+    """CPUs this process may use: the affinity mask (the Slurm allocation)
+    on Linux, the CPU count where there is no affinity call (macOS)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def load_galaxy_seds(store, galaxy_meta, wl_mask, n_threads=1):
     """Load galaxy SEDs from Zarr, grouping by array for efficient I/O.
 
     Two store layouts are supported (see ``_GALAXY_SED_LAYOUTS``):
@@ -554,46 +628,38 @@ def load_galaxy_seds(store, galaxy_meta, wl_mask):
     layout = galaxy_sed_layout(store)
     group_col, array_key, row_col = _GALAXY_SED_LAYOUTS[layout]
 
-    bad_total = 0
     bad_galaxies = []  # (sim, sed_index, n_bins, max_val)
 
-    for key_val, group in galaxy_meta.groupby(group_col):
+    groups = list(galaxy_meta.groupby(group_col))
+
+    def read_group(item):
+        key_val, group = item
         arr = store[array_key(key_val)]
         indices = group[row_col].values
-        scales = group["flux_scale"].values.astype(np.float32)
-
         if layout == "healpix":
             seds_full = np.asarray(arr[:])[indices]  # whole-pixel read
         else:
             seds_full = np.array(arr[indices])  # [N_group, N_wl_full]
-        seds_trimmed = seds_full[:, wl_mask]
+        return seds_full[:, wl_mask]
 
-        # Scrub catalog SED corruption: zero any non-finite or out-of-range
-        # bins. Only flagged bins are zeroed; the rest of the SED is preserved.
-        # Reported by (sim, sed_index), the source-template identity, which
-        # both layouts carry in the metadata.
-        bad_mask = ~np.isfinite(seds_trimmed) | (
-            np.abs(seds_trimmed) > _GALAXY_SED_VALUE_LIMIT
-        )
-        if bad_mask.any():
-            sims = group["sim"].values
-            sed_idx = group["sed_index"].values
-            for j in range(len(group)):
-                row_bad = bad_mask[j]
-                if row_bad.any():
-                    bad_galaxies.append((
-                        sims[j], int(sed_idx[j]), int(row_bad.sum()),
-                        float(np.abs(seds_trimmed[j, row_bad]).max()),
-                    ))
-                    bad_total += int(row_bad.sum())
-            seds_trimmed = np.where(bad_mask, 0.0, seds_trimmed)
-
-        # Scale and place into output array (preserving original row order)
-        iloc_positions = [galaxy_meta.index.get_loc(idx) for idx in group.index]
-        for j, pos in enumerate(iloc_positions):
-            spectra[pos] = seds_trimmed[j] * scales[j]
+    # Read and decompress the arrays in parallel threads (the Blosc decode
+    # releases the GIL); the results are consumed in group order, so the
+    # output is identical to a sequential read.
+    from concurrent.futures import ThreadPoolExecutor
+    # Default 1: process_pointing calls this from a background thread while
+    # the main thread feeds the GPU, and more decode threads starve it (see
+    # the zarr/Blosc thread limits at the top of this script).
+    if n_threads is None:
+        n_threads = _n_cpus()
+    n_threads = max(1, min(len(groups), int(n_threads), 8))
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        trimmed = pool.map(read_group, groups)
+        for (key_val, group), seds_trimmed in zip(groups, trimmed):
+            _place_group_seds(spectra, galaxy_meta, group, seds_trimmed,
+                              bad_galaxies)
 
     if bad_galaxies:
+        bad_total = sum(n for _, _, n, _ in bad_galaxies)
         # Deduplicate by (sim, sed_index) — same SED may appear multiple times
         # via RA padding replication.
         unique = {(s, i): (s, i, n, m) for s, i, n, m in bad_galaxies}
@@ -796,29 +862,32 @@ def setup_pipeline(
 
 def _manifest_rows(sca_num, orders, order_masks_sel, cone_indices,
                    is_star_sel, xsca_np, ysca_np, meta_cone, meta_cone_reset):
-    """Source-manifest rows of one SCA: one per source and order on it."""
-    rows = []
+    """Source-manifest rows of one SCA, one per source and order on it.
+
+    Returned as column chunks (one dict of arrays per order with sources),
+    which ``process_pointing`` concatenates into the manifest table. Built
+    column-wise: a per-row ``.iloc`` loop cost ~10 s per dense SCA.
+    """
+    chunks = []
     for order in orders:
         omask = order_masks_sel[order]
         if not omask.any():
             continue
         sel_cone_idx = cone_indices[omask]
-        sel_is_star = is_star_sel[omask]
-        for j, ci in enumerate(sel_cone_idx):
-            row = meta_cone_reset.iloc[ci]
-            rows.append({
-                "catalog_index": int(meta_cone.index[ci]),
-                "sca": sca_num,
-                "order": order,
-                "type": "PSF" if sel_is_star[j] else "SER",
-                "xsca": float(xsca_np[omask][j]),
-                "ysca": float(ysca_np[omask][j]),
-                "ra": float(row["ra"]),
-                "dec": float(row["dec"]),
-                "flux_scale": float(row["flux_scale"]),
-                "F158": float(row["F158"]),
-            })
-    return rows
+        n_rows = len(sel_cone_idx)
+        rows = meta_cone_reset.iloc[sel_cone_idx]
+        chunks.append({
+            "catalog_index": np.asarray(
+                meta_cone.index[sel_cone_idx], dtype=np.int64),
+            "sca": np.full(n_rows, sca_num, dtype=np.int64),
+            "order": np.full(n_rows, order, dtype=object),
+            "type": np.where(is_star_sel[omask], "PSF", "SER").astype(object),
+            "xsca": np.asarray(xsca_np)[omask].astype(np.float64),
+            "ysca": np.asarray(ysca_np)[omask].astype(np.float64),
+            **{c: rows[c].to_numpy(dtype=np.float64)
+               for c in ("ra", "dec", "flux_scale", "F158")},
+        })
+    return chunks
 
 
 def _kept_sca_records(sca_num, optical_payloads, element, xfpa, yfpa,
@@ -1030,6 +1099,88 @@ def process_pointing(
     dlam_angstroms = pipeline["dlam_angstroms"]
     psf_cache_dir = pipeline["psf_cache_dir"]
 
+    def load_sca_psf_payloads(sca_num):
+        """One PSF payload per distinct STPSF filter of this SCA; orders
+        sharing a filter (grism order "2" -> GRISM1) share it."""
+        by_filter, per_order = {}, {}
+        for order in element.orders:
+            fname = element.stpsf_filters[order]
+            if fname not in by_filter:
+                by_filter[fname] = psf_model.get_or_make_psf_payload(
+                    detector=f"WFI{sca_num:02d}", order=order,
+                    wavelengths=elements.psf_cache_wavelengths(element),
+                    stpsf_filter=fname,
+                    cache_dir=psf_cache_dir, verbose=False,
+                )
+            per_order[order] = by_filter[fname]
+        return by_filter, per_order
+
+    # Which SCAs are rendered: an existing complete FITS is kept unless
+    # force. Decided up front, so the background loads below only fetch
+    # data for SCAs that are rendered.
+    fits_problems = {}
+    render_scas = []
+    for s in sca_list:
+        fp = output_dir / f"{prefix}_detSCA{s:02d}.fits"
+        exists = fp.exists()
+        fits_problems[s] = (
+            fits_product_problem(str(fp), (DETECTOR_SIZE, DETECTOR_SIZE))
+            if exists and not force else None)
+        if force or not exists or fits_problems[s] is not None:
+            render_scas.append(s)
+
+    # Load the next rendered SCA's PSF caches in a background thread while
+    # this SCA runs (np.load releases the GIL). Holds at most one extra
+    # SCA's payloads.
+    from concurrent.futures import ThreadPoolExecutor
+    psf_prefetch = ThreadPoolExecutor(max_workers=1)
+    psf_futures = {}
+
+    def prefetch_psf(i):
+        if i < len(render_scas) and render_scas[i] not in psf_futures:
+            psf_futures[render_scas[i]] = psf_prefetch.submit(
+                load_sca_psf_payloads, render_scas[i])
+
+    def select_and_load(sca_num):
+        """Source selection and the galaxy-SED read of one SCA. Runs in a
+        background thread one rendered SCA ahead, so the SED read (~3-4 s per
+        dense SCA) overlaps the previous SCA's GPU work."""
+        t0 = time.time()
+        order_masks, any_mask = select_sources_per_order(
+            pipeline["sca_data"][sca_num]["optical_payloads"], xfpa, yfpa,
+            element.orders, element.lam_min, element.lam_max,
+        )
+        n_any = int(any_mask.sum())
+        t_select = time.time() - t0
+        spectra, t_sed = None, 0.0
+        if n_any > 0:
+            any_np = np.asarray(any_mask)
+            gal_rows = np.where(any_np)[0][is_galaxy[any_np]]
+            if len(gal_rows):
+                t1 = time.time()
+                spectra = load_galaxy_seds(
+                    pipeline["store"], meta_cone_reset.iloc[gal_rows],
+                    pipeline["wl_mask"])
+                t_sed = time.time() - t1
+        return dict(order_masks=order_masks, any_mask=any_mask, n_any=n_any,
+                    t_select=t_select,
+                    galaxy_spectra=spectra, t_sed=t_sed)
+
+    sel_prefetch = ThreadPoolExecutor(max_workers=1)
+    sel_futures = {}
+
+    def prefetch_sel(i):
+        if i < len(render_scas) and render_scas[i] not in sel_futures:
+            sel_futures[render_scas[i]] = sel_prefetch.submit(
+                select_and_load, render_scas[i])
+
+    # Per-SCA FITS and PNG writes run in a background thread; all are
+    # joined (and any error raised) before the pointing's mosaic/manifest.
+    io_pool = ThreadPoolExecutor(max_workers=1)
+    io_futures = []
+
+    prefetch_psf(0)
+    prefetch_sel(0)
     for sca_num in sca_list:
         log(f"\n  SCA {sca_num}:")
         t_sca = time.time()
@@ -1039,8 +1190,7 @@ def process_pointing(
         stem = f"{prefix}_detSCA{sca_num:02d}"
         fits_path = str(output_dir / f"{stem}.fits")
         png_path = str(output_dir / f"{stem}.png")
-        problem = (fits_product_problem(fits_path, (DETECTOR_SIZE, DETECTOR_SIZE))
-                   if Path(fits_path).exists() and not force else None)
+        problem = fits_problems[sca_num]
         if Path(fits_path).exists() and force:
             log(f"    FITS exists, --force: re-rendering.")
             Path(fits_path).unlink()
@@ -1071,20 +1221,14 @@ def process_pointing(
         t_jit = time.time()
         detector_name = f"WFI{sca_num:02d}"
 
-        # One payload per distinct STPSF filter; orders sharing a filter
-        # (grism order "2" -> GRISM1) share the loaded payload.
-        payloads_by_filter = {}
-        psf_payloads = {}
-        for order in element.orders:
-            fname = element.stpsf_filters[order]
-            if fname not in payloads_by_filter:
-                payloads_by_filter[fname] = psf_model.get_or_make_psf_payload(
-                    detector=detector_name, order=order,
-                    wavelengths=elements.psf_cache_wavelengths(element),
-                    stpsf_filter=fname,
-                    cache_dir=psf_cache_dir, verbose=False,
-                )
-            psf_payloads[order] = payloads_by_filter[fname]
+        i_render = render_scas.index(sca_num)
+        prefetch_psf(i_render)
+        t_psfload = time.time()
+        payloads_by_filter, psf_payloads = psf_futures.pop(sca_num).result()
+        prefetch_psf(i_render + 1)
+        prefetch_sel(i_render)
+        log(f"    PSF caches ({detector_name}): {time.time() - t_psfload:.2f}s "
+            f"(prefetched)")
 
         check_psf_payloads(psf_payloads, pipeline.get("psf_geometry"), detector_name)
         star_fori_fns = {}
@@ -1137,11 +1281,13 @@ def process_pointing(
         log(f"    JIT compile: {time.time() - t_jit:.1f}s")
 
         # -- Select sources for this SCA (per order) -------------------------
-        order_masks, any_mask = select_sources_per_order(
-            sd["optical_payloads"], xfpa, yfpa,
-            element.orders, element.lam_min, element.lam_max,
-        )
-        n_any = int(any_mask.sum())
+        # Computed by select_and_load, one rendered SCA ahead.
+        t_wait = time.time()
+        sel = sel_futures.pop(sca_num).result()
+        t_wait = time.time() - t_wait
+        prefetch_sel(i_render + 1)
+        order_masks, any_mask = sel["order_masks"], sel["any_mask"]
+        n_any = sel["n_any"]
 
         sca_counts = {order: {"stars": 0, "galaxies": 0} for order in element.orders}
         source_counts[sca_num] = sca_counts
@@ -1192,7 +1338,8 @@ def process_pointing(
             is_galaxy_sel = is_galaxy[any_mask_np]
             n_stars_sel = int(is_star_sel.sum())
             n_galaxies_sel = int(is_galaxy_sel.sum())
-            log(f"    Selected: {n_stars_sel} stars, {n_galaxies_sel} galaxies")
+            log(f"    Selected: {n_stars_sel} stars, {n_galaxies_sel} galaxies "
+                f"in {sel['t_select']:.2f}s (prefetched; waited {t_wait:.2f}s)")
 
             cone_indices = np.where(any_mask_np)[0]
             star_cone_indices = np.where(is_star)[0]
@@ -1205,16 +1352,13 @@ def process_pointing(
             galaxy_sersic = None
             galaxy_spectra_sel = None
             if n_galaxies_sel > 0:
-                t0 = time.time()
                 gal_sel_meta = meta_cone_reset.iloc[
                     cone_indices[is_galaxy_sel]
                 ]
-                galaxy_spectra_sel = load_galaxy_seds(
-                    pipeline["store"], gal_sel_meta, pipeline["wl_mask"],
-                )
+                galaxy_spectra_sel = sel["galaxy_spectra"]
                 log(f"    Galaxy SEDs: {n_galaxies_sel} spectra "
                     f"({galaxy_spectra_sel.nbytes / 1e6:.1f} MB) "
-                    f"in {time.time() - t0:.2f}s")
+                    f"in {sel['t_sed']:.2f}s (prefetched)")
                 # Per-galaxy Sersic parameters only. The images themselves
                 # are generated per dispersion batch inside
                 # disperse_batched_sersic_galaxies, so GPU memory does not
@@ -1297,12 +1441,13 @@ def process_pointing(
                     log(f"    Order {order}: {n_gal_order} galaxies in "
                         f"{elapsed:.2f}s ({ms_per:.1f} ms/galaxy)")
 
-            # Collect manifest rows
+            t_manifest = time.time()
             manifest_rows.extend(_manifest_rows(
                 sca_num, element.orders, order_masks_sel, cone_indices,
                 is_star_sel, xsca_all_np, ysca_all_np,
                 meta_cone, meta_cone_reset,
             ))
+            log(f"    Manifest rows: {time.time() - t_manifest:.2f}s")
 
         else:
             log(f"    No sources on detector.")
@@ -1349,24 +1494,39 @@ def process_pointing(
                 f"{n_inf} Inf pixels in bbox "
                 f"x[{xs.min()},{xs.max()}] y[{ys.min()},{ys.max()}]")
 
-        # Write per-SCA outputs
-        t0 = time.time()
-        write_fits(output_np, isim_np, fits_path,
-                   pointing_ra, pointing_dec, pointing_pa, sca_num,
-                   exptime, key_data, seed,
-                   extra_headers=extra_headers,
-                   poisson=sca_key is not None)
-        t_fits = time.time() - t0
-        t0 = time.time()
-        write_png(output_np, png_path)
-        t_png = time.time() - t0
+        # Statistics for the log line, taken before the write is queued:
+        # astropy byteswaps a little-endian array in place while writing it,
+        # so output_np must not be read while its write is in flight.
+        flux, peak = float(output_np.sum()), float(output_np.max())
+
+        # Write per-SCA outputs (background thread; joined after the loop)
+        def write_outputs(output_np=output_np, isim_np=isim_np,
+                          fits_path=fits_path, png_path=png_path,
+                          sca_num=sca_num, key_data=key_data,
+                          poisson=sca_key is not None):
+            write_fits(output_np, isim_np, fits_path,
+                       pointing_ra, pointing_dec, pointing_pa, sca_num,
+                       exptime, key_data, seed,
+                       extra_headers=extra_headers, poisson=poisson)
+            write_png(output_np, png_path)
+        io_futures.append(io_pool.submit(write_outputs))
 
         elapsed_sca = time.time() - t_sca
-        log(f"    I/O: transfer {t_transfer:.2f}s, "
-            f"FITS {t_fits:.2f}s, PNG {t_png:.2f}s")
-        log(f"    Total: {elapsed_sca:.2f}s, flux={output_np.sum():.4e}, "
-            f"peak={output_np.max():.4e}")
+        log(f"    I/O: transfer {t_transfer:.2f}s, FITS + PNG queued")
+        log(f"    Total: {elapsed_sca:.2f}s, flux={flux:.4e}, "
+            f"peak={peak:.4e}")
         log(f"    Memory: {memory_report()}")
+
+    # Join the background writers (re-raises any write error) and stop the
+    # prefetch threads.
+    t0 = time.time()
+    for fut in io_futures:
+        fut.result()
+    io_pool.shutdown()
+    sel_prefetch.shutdown(cancel_futures=True)
+    psf_prefetch.shutdown(cancel_futures=True)
+    if io_futures:
+        log(f"\n  Per-SCA FITS/PNG writes finished (waited {time.time() - t0:.2f}s)")
 
     # -- Mosaic PNG ----------------------------------------------------------
     if len(sca_list) > 1:
@@ -1382,19 +1542,12 @@ def process_pointing(
         import pyarrow as pa
         manifest_path = output_dir / f"{prefix}_sources.parquet"
         manifest_table = pa.table({
-            "catalog_index": [r["catalog_index"] for r in manifest_rows],
-            "sca": [r["sca"] for r in manifest_rows],
-            "order": [r["order"] for r in manifest_rows],
-            "type": [r["type"] for r in manifest_rows],
-            "xsca": [r["xsca"] for r in manifest_rows],
-            "ysca": [r["ysca"] for r in manifest_rows],
-            "ra": [r["ra"] for r in manifest_rows],
-            "dec": [r["dec"] for r in manifest_rows],
-            "flux_scale": [r["flux_scale"] for r in manifest_rows],
-            "F158": [r["F158"] for r in manifest_rows],
+            col: np.concatenate([chunk[col] for chunk in manifest_rows])
+            for col in ("catalog_index", "sca", "order", "type", "xsca",
+                        "ysca", "ra", "dec", "flux_scale", "F158")
         })
         pq.write_table(manifest_table, str(manifest_path))
-        log(f"\n  Source manifest: {len(manifest_rows)} rows -> {manifest_path}")
+        log(f"\n  Source manifest: {manifest_table.num_rows} rows -> {manifest_path}")
 
     # -- Metadata YAML -------------------------------------------------------
     pointing_key_data = jax.random.key_data(pointing_key).tolist() \
