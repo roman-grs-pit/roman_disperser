@@ -41,10 +41,14 @@ def _raise_rendered(**kwargs):
     raise _Rendered
 
 
+SIZE = 4   # detector size for these tests, so a complete product is small
+
+
 @pytest.fixture
 def no_render(bdi, monkeypatch):
     monkeypatch.setattr(bdi, "psf_model", types.SimpleNamespace(
         get_or_make_psf_payload=_raise_rendered))
+    monkeypatch.setattr(bdi, "DETECTOR_SIZE", SIZE)
 
 
 def _pipeline():
@@ -65,12 +69,13 @@ def _pipeline():
 
 
 def _existing_fits(output_dir):
-    """An 'old' SCA 5 FITS where process_pointing will look for it."""
+    """An 'old', complete SCA 5 FITS where process_pointing will look for it."""
     output_dir.mkdir(parents=True)
     path = output_dir / f"grism_{output_dir.name}_detSCA05.fits"
     fits.HDUList([
         fits.PrimaryHDU(),
-        fits.ImageHDU(np.full((4, 4), 7.0, np.float32), name="MODEL"),
+        fits.ImageHDU(np.full((SIZE, SIZE), 7.0, np.float32), name="MODEL"),
+        fits.ImageHDU(np.full((SIZE, SIZE), 7.0, np.float32), name="ISIM"),
     ]).writeto(path)
     return path
 

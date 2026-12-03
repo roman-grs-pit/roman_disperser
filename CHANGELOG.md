@@ -83,6 +83,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ROMAN_DISPERSER_REQUIRE_PSF_CACHE` set, it raises `FileNotFoundError`
   instead, for runs that must use the vendored caches. `force_regenerate=True`
   works as before, without a warning.
+- **Resume re-renders incomplete FITS products.** An existing SCA FITS was
+  skipped whatever its state, so a file cut short by an interrupted run
+  stayed truncated. It is now skipped only if it opens and has MODEL and
+  ISIM of the detector shape with all their data present (new
+  `pipeline.fits_product_problem`); otherwise it is re-rendered with a
+  `RuntimeWarning`. This also applies to `build_dispersed_image` (quick
+  mode). `write_fits` writes `<name>.part` and renames it when done, so an
+  interrupted write no longer leaves a truncated product.
 
 ## [0.16.0] - 2026-10-27
 
