@@ -35,8 +35,10 @@ Multi-worker partitioning: each worker globs the full file list, sorts,
 hashes, and processes ``[idx % num_workers == worker_index]``. The manifest
 hash is logged at startup so cross-worker drift can be detected from logs.
 
-Idempotent: outputs that already exist are skipped, so re-submitting after
-a partial completion just fills in the gaps.
+Re-running is safe: an L2 output is skipped if it exists and is at least as
+new as its disperser FITS, so re-submitting after a partial completion just
+fills in the gaps. An L2 older than its FITS (the FITS was re-rendered) is
+deleted and re-wrapped; a dry run never deletes anything.
 
 Bandpass resolution (per file): ``--bandpass`` if given explicitly, else the
 file's ``OPTELEM`` header card (written by the disperser since v0.13; the
@@ -159,9 +161,10 @@ def wrap_one(fits_path: Path, input_root: Path, output_root: Path,
              cli_element: str | None, level: int,
              dry_run: bool) -> WrapResult:
     out = derive_output_path(fits_path, input_root, output_root)
-    if out.exists():
+    if out.exists() and out.stat().st_mtime >= fits_path.stat().st_mtime:
         return WrapResult(fits_path, out, "skipped", 0.0, None, None,
                           note="output exists")
+    stale = out.exists()
 
     out.parent.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{out.stem}.log"
@@ -185,6 +188,12 @@ def wrap_one(fits_path: Path, input_root: Path, output_root: Path,
     if dry_run:
         return WrapResult(fits_path, out, "skipped", 0.0, None, log_path,
                           note=f"dry-run: {' '.join(cmd)}")
+
+    if stale:
+        # Only now, after the dry-run exit and all header checks, so a dry
+        # run or a header error never deletes the existing L2.
+        print(f"[wrap] {out.name} is older than {fits_path.name}: re-wrapping")
+        out.unlink()
 
     t0 = time.monotonic()
     with open(log_path, "w") as logf:
