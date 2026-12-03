@@ -35,8 +35,10 @@ Multi-worker partitioning: each worker globs the full file list, sorts,
 hashes, and processes ``[idx % num_workers == worker_index]``. The manifest
 hash is logged at startup so cross-worker drift can be detected from logs.
 
-Idempotent: outputs that already exist are skipped, so re-submitting after
-a partial completion just fills in the gaps.
+Re-running is safe: an L2 output is skipped if it exists and is at least as
+new as its disperser FITS, so re-submitting after a partial completion just
+fills in the gaps. An L2 older than its FITS (the FITS was re-rendered) is
+deleted and re-wrapped; a dry run never deletes anything.
 
 Bandpass resolution (per file): ``--bandpass`` if given explicitly, else the
 file's ``OPTELEM`` header card (written by the disperser since v0.13; the
