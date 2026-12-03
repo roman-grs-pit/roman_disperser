@@ -1,0 +1,23 @@
+{
+ "Apple M6": {
+  "ms_per_gal": {
+   "0": 78.0,
+   "1": 81.95,
+   "2": 82.33
+  },
+  "noscatter_ms_per_gal": 41.34,
+  "ms_per_src": {
+   "star/default": {
+    "0": 28.37,
+    "1": 29.09,
+    "2": 28.41
+   },
+   "galaxy/default": {
+    "0": 84.38,
+    "1": 85.95,
+    "2": 83.44
+   }
+  },
+  "provenance": "2026-12-03 laptop CPU runs (Apple M6, macOS, conda env roman-disperser-tutorials, jax 0.11.2 CPU), perf/benchmark-stars-cpu d099529 on main 163073e; SCA 5 PSF caches, dlam=2 A, chunk=2000; gate rows n_gal=20 batch=20, star rows n_star=100 batch=100, galaxy rows n_gal=20 batch=20; median over 3 runs (one with 2 repeats, two with 3) of the min over repeats. default = how build_dispersed_image renders on main (floor deposit, no rebinning). Healthy CPU scatter ratio (baseline/noscatter) is 1.8-2.1, above the GPU-calibrated 1.5 gate: gate CPU results with --max-ratio 2.5. Run-to-run spread about 5 %."
+ }
+}
