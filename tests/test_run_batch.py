@@ -39,9 +39,10 @@ def _run(bdi, tmp_path, rows):
     t.write(ppath, format="ascii.ecsv")
 
     out = tmp_path / "out"
-    for r in t:
-        (out / bdi._pointing_dir_name(ppath.stem, r)).mkdir(parents=True,
-                                                             exist_ok=True)
+    for r in t:                     # finished pointings: nothing is rendered
+        name = bdi._pointing_dir_name(ppath.stem, r)
+        (out / name).mkdir(parents=True, exist_ok=True)
+        (out / name / f"grism_{name}_meta.yaml").write_text("{}")
     cfg = tmp_path / "config.yaml"
     cfg.write_text(yaml.safe_dump({"seed": 1, "output_dir": str(out),
                                    "scas": [5]}))

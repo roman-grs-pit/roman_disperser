@@ -45,6 +45,7 @@ import os
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 # -- Early CLI pre-parse for flags that must be set before JAX import --------
@@ -85,7 +86,7 @@ from roman_disperser.pipeline import (
     load_sensitivities,
     make_batched_star_fori, disperse_batched_stars,
     make_batched_galaxy_fori, disperse_batched_sersic_galaxies,
-    write_fits, write_png, write_mosaic_png, write_mosaic_from_directory,
+    write_fits, fits_product_problem, write_png, write_mosaic_png, write_mosaic_from_directory,
     get_code_version, get_git_sha, make_sca_keys, draw_isim,
 )
 import roman_disperser.optical_model_jax as omj
@@ -759,6 +760,69 @@ def setup_pipeline(
 # Per-pointing processing
 # ---------------------------------------------------------------------------
 
+def _manifest_rows(sca_num, orders, order_masks_sel, cone_indices,
+                   is_star_sel, xsca_np, ysca_np, meta_cone, meta_cone_reset):
+    """Source-manifest rows of one SCA: one per source and order on it."""
+    rows = []
+    for order in orders:
+        omask = order_masks_sel[order]
+        if not omask.any():
+            continue
+        sel_cone_idx = cone_indices[omask]
+        sel_is_star = is_star_sel[omask]
+        for j, ci in enumerate(sel_cone_idx):
+            row = meta_cone_reset.iloc[ci]
+            rows.append({
+                "catalog_index": int(meta_cone.index[ci]),
+                "sca": sca_num,
+                "order": order,
+                "type": "PSF" if sel_is_star[j] else "SER",
+                "xsca": float(xsca_np[omask][j]),
+                "ysca": float(ysca_np[omask][j]),
+                "ra": float(row["ra"]),
+                "dec": float(row["dec"]),
+                "flux_scale": float(row["flux_scale"]),
+                "F158": float(row["F158"]),
+            })
+    return rows
+
+
+def _kept_sca_records(sca_num, optical_payloads, element, xfpa, yfpa,
+                      is_star, meta_cone, meta_cone_reset):
+    """Source counts and manifest rows of an SCA whose FITS is kept.
+
+    Same selection and SCA coordinates as the render path in
+    ``process_pointing``, without rendering.
+    """
+    counts = {order: {"stars": 0, "galaxies": 0} for order in element.orders}
+    order_masks, any_mask = select_sources_per_order(
+        optical_payloads, xfpa, yfpa,
+        element.orders, element.lam_min, element.lam_max,
+    )
+    any_mask_np = np.asarray(any_mask)
+    if not any_mask_np.any():
+        return counts, []
+    xsca_all, ysca_all = omj.fpa_to_sca(
+        optical_payloads["1"], xfpa[any_mask], yfpa[any_mask],
+    )
+    is_star_sel = is_star[any_mask_np]
+    is_galaxy_sel = (meta_cone_reset["type"] == "SER").values[any_mask_np]
+    order_masks_sel = {
+        order: np.asarray(order_masks[order])[any_mask_np]
+        for order in element.orders
+    }
+    for order in element.orders:
+        omask = order_masks_sel[order]
+        counts[order]["stars"] = int((omask & is_star_sel).sum())
+        counts[order]["galaxies"] = int((omask & is_galaxy_sel).sum())
+    rows = _manifest_rows(
+        sca_num, element.orders, order_masks_sel, np.where(any_mask_np)[0],
+        is_star_sel, np.asarray(xsca_all), np.asarray(ysca_all),
+        meta_cone, meta_cone_reset,
+    )
+    return counts, rows
+
+
 def process_pointing(
     pipeline,
     pointing_ra,
@@ -933,8 +997,15 @@ def process_pointing(
         stem = f"{prefix}_detSCA{sca_num:02d}"
         fits_path = str(output_dir / f"{stem}.fits")
         png_path = str(output_dir / f"{stem}.png")
+        problem = (fits_product_problem(fits_path, (DETECTOR_SIZE, DETECTOR_SIZE))
+                   if Path(fits_path).exists() and not force else None)
         if Path(fits_path).exists() and force:
             log(f"    FITS exists, --force: re-rendering.")
+            Path(fits_path).unlink()
+        elif problem is not None:
+            warnings.warn(f"{fits_path} exists but is incomplete ({problem}); "
+                          f"re-rendering it.", RuntimeWarning, stacklevel=2)
+            log(f"    FITS incomplete ({problem}): re-rendering.")
             Path(fits_path).unlink()
         elif Path(fits_path).exists():
             log(f"    FITS exists, skipping.")
@@ -942,6 +1013,13 @@ def process_pointing(
             from astropy.io import fits as afits
             with afits.open(fits_path) as hdul:
                 sca_model_np[sca_num] = hdul["MODEL"].data.copy()
+            # Its sources still go into the manifest and the meta YAML, so a
+            # resumed pointing's records cover every SCA.
+            source_counts[sca_num], rows = _kept_sca_records(
+                sca_num, sd["optical_payloads"], element, xfpa, yfpa,
+                is_star, meta_cone, meta_cone_reset,
+            )
+            manifest_rows.extend(rows)
             continue
 
         # -- Build dispersers and JIT-compile for this SCA -------------------
@@ -1176,26 +1254,11 @@ def process_pointing(
                         f"{elapsed:.2f}s ({ms_per:.1f} ms/galaxy)")
 
             # Collect manifest rows
-            for order in element.orders:
-                omask = order_masks_sel[order]
-                if not omask.any():
-                    continue
-                sel_cone_idx = cone_indices[omask]
-                sel_is_star = is_star_sel[omask]
-                for j, ci in enumerate(sel_cone_idx):
-                    row = meta_cone_reset.iloc[ci]
-                    manifest_rows.append({
-                        "catalog_index": int(meta_cone.index[ci]),
-                        "sca": sca_num,
-                        "order": order,
-                        "type": "PSF" if sel_is_star[j] else "SER",
-                        "xsca": float(xsca_all_np[omask][j]),
-                        "ysca": float(ysca_all_np[omask][j]),
-                        "ra": float(row["ra"]),
-                        "dec": float(row["dec"]),
-                        "flux_scale": float(row["flux_scale"]),
-                        "F158": float(row["F158"]),
-                    })
+            manifest_rows.extend(_manifest_rows(
+                sca_num, element.orders, order_masks_sel, cone_indices,
+                is_star_sel, xsca_all_np, ysca_all_np,
+                meta_cone, meta_cone_reset,
+            ))
 
         else:
             log(f"    No sources on detector.")
@@ -1321,9 +1384,13 @@ def process_pointing(
     }
     if extra_meta:
         meta_yaml.update(extra_meta)
+    # Written last, and via a .part file, since run_batch takes it as the
+    # sign that the pointing is finished.
     meta_path = output_dir / f"{prefix}_meta.yaml"
-    with open(meta_path, "w") as f:
+    meta_part = meta_path.with_name(meta_path.name + ".part")
+    with open(meta_part, "w") as f:
         yaml.dump(meta_yaml, f, default_flow_style=False, sort_keys=False)
+    os.replace(meta_part, meta_path)
 
     log(f"\n  Pointing complete in {time.time() - t_total:.1f}s")
 
@@ -1398,10 +1465,15 @@ def build_dispersed_image(
     """
     output_file = Path(output_file)
     if not force and output_file.exists():
-        if verbose:
-            print(f"Skipping {output_file} (already exists, "
-                  f"use --force to overwrite)")
-        return None
+        problem = fits_product_problem(output_file,
+                                       (DETECTOR_SIZE, DETECTOR_SIZE))
+        if problem is None:
+            if verbose:
+                print(f"Skipping {output_file} (already exists, "
+                      f"use --force to overwrite)")
+            return None
+        warnings.warn(f"{output_file} exists but is incomplete ({problem}); "
+                      f"re-rendering it.", RuntimeWarning, stacklevel=2)
 
     pipeline = setup_pipeline(
         [sca],
@@ -1759,14 +1831,16 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
     verbose : bool
         Print progress.
     force : bool
-        Overwrite existing pointing directories (default: skip them).
+        Re-render existing pointings. By default a pointing is skipped if
+        its meta YAML exists (it is written last); a pointing directory
+        without one was interrupted and is resumed, keeping its complete
+        SCA products.
     worker_index : int, optional
         This worker's index (0-based) for parallel runs.
     num_workers : int, optional
         Total number of parallel workers.  When set, this worker processes
         only pointings where ``index % num_workers == worker_index``.
     """
-    import warnings
     from astropy.table import Table
 
     with open(config_path) as f:
@@ -1859,15 +1933,22 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
     output_dir = Path(cfg["output_dir"])
 
     # Check which pointings need processing before expensive setup.
+    output_prefix = cfg.get("output_prefix")
     pointings_todo = []
+    n_resumed = 0
     for idx, row in enumerate(ptable):
         # Worker partitioning: round-robin over filtered pointing list
         if num_workers is not None and idx % num_workers != worker_index:
             continue
         name = _pointing_dir_name(pointing_filename, row)
         pointing_dir = output_dir / name
-        if force or not pointing_dir.exists():
+        # The meta YAML is written last, so a directory without it is an
+        # interrupted pointing: process it, keeping its complete SCAs.
+        meta_path = pointing_dir / f"{output_prefix or element.name}_{name}_meta.yaml"
+        if force or not meta_path.exists():
             pointings_todo.append(row)
+            if not force and pointing_dir.exists():
+                n_resumed += 1
 
     log(f"Config: {config_path}")
     log(f"Pointings: {pointings_path}")
@@ -1879,9 +1960,12 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
         log(f"Worker: {worker_index}/{num_workers}")
     log(f"Pointings: {len(ptable)} total, "
         f"{len(pointings_todo)} to process")
+    if n_resumed:
+        log(f"  {n_resumed} of them interrupted earlier (no meta YAML): "
+            f"resuming, complete SCAs are kept")
 
     if not pointings_todo:
-        log("Nothing to do (all pointings exist, use --force to overwrite).")
+        log("Nothing to do (all pointings are finished, use --force to overwrite).")
         return
 
     # Setup pipeline (one-time)
@@ -1963,7 +2047,7 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
             verbose=verbose,
             extra_headers=extra_headers,
             extra_meta=extra_meta,
-            output_prefix=cfg.get("output_prefix"),
+            output_prefix=output_prefix,
             force=force,
         )
 
