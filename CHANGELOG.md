@@ -119,6 +119,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kept on resume now also goes into the source manifest and the meta
   YAML's `source_counts`, which before covered only the SCAs rendered in
   the last run.
+- **Star and CPU rows in the deposit benchmark.** `benchmarks/bench_deposit.py`
+  keeps the gated galaxy pair (and the `gpu.json` format) and adds
+  production-throughput rows: stars through `run_star_batch` (47² native
+  stamps) and galaxies through `run_galaxy_batch`, in ms per source per
+  order, selected with `--kinds` and `--settings`. The same command runs on
+  CPU and GPU. `check_perf.py` keys CPU results by the CPU model and gates
+  them against `baselines/cpu.json`; the absolute gate also covers the
+  star / galaxy rows a baseline lists (`ms_per_src`). New
+  `benchmarks/compare.py` prints two or more results side by side.
 
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
