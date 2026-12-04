@@ -33,11 +33,128 @@ Two rules, both learned the hard way (see `get_fpa_pos`):
    library code would silently change the numerics of any other JAX work
    sharing the interpreter — including code that legitimately wants TF32.
    `tests/test_precision_convention.py` enforces the annotation by AST scan.
+
+Position contractions: einsum vs elementwise
+--------------------------------------------
+The source-position math (the 2x2 PA rotation, the 2D position polynomial,
+the trace-coefficient polynomials and their wavelength/dely evaluation, here
+and in `disperser`) contracts over at most ~6 terms. Written as matmul/einsum,
+XLA:GPU lowers these to Triton GEMM fusions whose tile configuration the
+autotuner picks by *timing* at each compile. Two configurations sum in
+different orders, so a fresh compile can move a source by 1-2 float32 ulp
+(~5e-4 px), which shows as a ~1.5e-4-of-peak dipole on steep traces
+(roman-disperser-notes agent_work/tests_cluster/RESULTS_determinism.md). Modes:
+
+- ``"horner"`` (default): nested Horner evaluation, vectorised over the
+  coefficient indices. No GEMM, so no autotuned kernel choice: every compile
+  gives the same bits. Also the most accurate (rms 3e-4 px vs 4.5e-4 px for
+  einsum against a float64 evaluation, SCA 5, orders 0/1/2) and the fastest
+  (GPU 0.16 vs 0.22 ms, CPU 6 vs 19 ms for 140k sources in `trace_beam`).
+- ``"elementwise"``: the einsum sums as broadcast-multiply + ``jnp.sum``. Also
+  GEMM-free, but 1.5-3x slower on CPU; kept for comparison.
+- ``"einsum"``: the original einsum/matmul code, kept for comparison. On GPU a
+  fresh compile can land on either of two Triton GEMM configurations.
+
+Select with the environment variable ``ROMAN_DISPERSER_POSITION_CONTRACTION``
+(read at import) or :func:`set_position_contraction` (which clears JAX's jit
+caches, because the mode is read when a function is traced).
+
+Scope: production dispersed positions go through :func:`trace_sca` (its own
+fixed-order Horner, see there), which this setting does not touch. The
+setting governs the FPA-based functions: ``get_fpa_pos_from_offsets``,
+``get_mpa_coords``, ``get_trace_coeffs``, ``trace_beam`` (so the
+``ROMAN_DISPERSER_POSITIONS=legacy`` path of ``trace_sca``,
+``catalog.select_sources`` and the driver's selection positions) and the
+legacy ``disperser`` module.
 """
+
+import math
+import os
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+POSITION_CONTRACTION_MODES = ("elementwise", "horner", "einsum")
+POSITION_CONTRACTION = os.environ.get("ROMAN_DISPERSER_POSITION_CONTRACTION", "horner")
+if POSITION_CONTRACTION not in POSITION_CONTRACTION_MODES:
+    raise ValueError(
+        f"ROMAN_DISPERSER_POSITION_CONTRACTION={POSITION_CONTRACTION!r}; "
+        f"expected one of {POSITION_CONTRACTION_MODES}")
+
+
+def set_position_contraction(mode):
+    """Select ``"elementwise"`` or ``"einsum"`` position contractions.
+
+    The mode is read when a function is traced, so this clears JAX's jit
+    caches; functions compiled before the call recompile on next use.
+    """
+    global POSITION_CONTRACTION
+    if mode not in POSITION_CONTRACTION_MODES:
+        raise ValueError(f"mode {mode!r}; expected one of {POSITION_CONTRACTION_MODES}")
+    POSITION_CONTRACTION = mode
+    jax.clear_caches()
+
+
+def _elementwise():
+    """True for both GEMM-free modes ("elementwise" broadcast-sum, "horner")."""
+    return POSITION_CONTRACTION in ("elementwise", "horner")
+
+
+def _horner():
+    return POSITION_CONTRACTION == "horner"
+
+
+def _horner1d(t, coef):
+    """sum_i coef[i] t^i by Horner; coef is a static-length sequence of arrays broadcastable with t."""
+    p = coef[-1]
+    if len(coef) == 1:
+        return p + jnp.zeros_like(t)
+    for c in coef[-2::-1]:
+        p = p * t + c
+    return p
+
+
+def _horner2d(x, y, coef):
+    """sum_ij coef[..., i, j] x^i y^j by nested Horner.
+
+    Vectorised over the coefficient indices: one Horner pass in y over the
+    last axis (all i at once), then one in x. Per element this is the same
+    sequence of multiply-adds as a fully unrolled Horner, but the traced
+    program has only n_i + n_j steps, which keeps compiles of the galaxy
+    batch (vmap/jvp/transpose of this) small.
+    """
+    ni, nj = coef.shape[-2:]
+    t = coef[..., nj - 1, None]                 # [..., ni, 1]
+    for j in range(nj - 2, -1, -1):
+        t = t * y + coef[..., j, None]          # [..., ni, n]
+    t = t + jnp.zeros_like(y)                   # nj == 1: broadcast to [..., ni, n]
+    p = t[..., ni - 1, :]
+    for i in range(ni - 2, -1, -1):
+        p = p * x + t[..., i, :]
+    return p
+
+
+def _poly2d(x_powers, coef, y_powers):
+    """sum_ij x_powers[n,i] coef[i,j] y_powers[n,j] -> [n]  ('ni,ij,nj->n')."""
+    if _elementwise():
+        return jnp.sum(x_powers[:, :, None] * coef[None] * y_powers[:, None, :], axis=(1, 2))
+    return jnp.einsum('ni,ij,nj->n', x_powers, coef, y_powers, precision='highest')
+
+
+def _poly2d_coeffs(x_powers, coef, y_powers):
+    """sum_jk x_powers[n,j] coef[i,j,k] y_powers[n,k] -> [i,n]  ('nj,ijk,nk->in')."""
+    if _elementwise():
+        return jnp.sum(x_powers[None, :, :, None] * coef[:, None, :, :]
+                       * y_powers[None, :, None, :], axis=(2, 3))
+    return jnp.einsum('nj,ijk,nk->in', x_powers, coef, y_powers, precision='highest')
+
+
+def _poly1d(powers, coef):
+    """sum_i powers[n,i] coef[i,n] -> [n]  ('ni,in->n')."""
+    if _elementwise():
+        return jnp.sum(powers * coef.T, axis=1)
+    return jnp.einsum('ni,in->n', powers, coef, precision='highest')
 
 
 def make_sca_payload(model, sca: int, order: str = "1"):
@@ -94,7 +211,167 @@ def make_sca_payload(model, sca: int, order: str = "1"):
             "C_ijk": jnp.asarray(model.beam_coeffs[order]["C_ijk"], dtype=jnp.float32),
             "D_ijk": jnp.asarray(model.beam_coeffs[order]["D_ijk"], dtype=jnp.float32),
         },
+        # SCA-local re-expansion of the same polynomials (float64 on the host,
+        # stored float32), evaluated by `trace_sca`. See its docstring.
+        "local": make_local_poly(model, sca, order),
+        # float64 host copies of the detector constants (Python floats: a
+        # label, never a jit argument) for the host-side float64 maps.
+        "host": {
+            "crpix1": float(model.detmod["crpix1"]),
+            "crpix2": float(model.detmod["crpix2"]),
+            "pixel_scale": float(model.detmod["pixel_scale"]),
+            "plate_scale": float(model.detmod["plate_scale"]),
+            "xy_center": (float(xcen), float(ycen)),
+        },
     }
+
+
+# -------- SCA-local trace (precision) --------
+#
+# The legacy chain sca_to_fpa -> trace_beam -> mpa_to_sca carries absolute
+# FPA degrees (~0.3 deg) and MPA millimetres (~100 mm) in float32 and
+# subtracts the SCA centre at the very end. One float32 ulp of 100 mm is
+# 7.6e-6 mm ~ 7.6e-4 px, and the coefficients themselves (X_ij in mm) lose as
+# much when cast to float32, so the dispersed positions came out 1-7e-4 px
+# off (median) and up to 4.5e-3 px (SCAs far from the FPA centre). At a
+# bright, steep trace edge (~0.3 peak/px) that is a dipole of up to ~7e-4 of
+# peak. Re-expanding every polynomial on the host, in float64, in the
+# *normalised pixel offsets from the SCA reference pixel* and folding the
+# SCA-centre subtraction and the mm->px scale into the coefficients keeps every
+# float32 intermediate small; what is left is the float32 rounding of the
+# final absolute pixel position (<= 1.2e-4 px at x > 2048).
+
+LOCAL_SCALE = 2048.0   # u = (crpix1 - xsca) / LOCAL_SCALE, v = (ysca - crpix2) / LOCAL_SCALE
+POSITION_MODES = ("local", "legacy")
+
+
+def _shift_poly2d(C, x0, sx, y0, sy):
+    """Re-expand ``sum_ij C[i,j] x^i y^j`` with ``x = x0 + sx*u``,
+    ``y = y0 + sy*v`` as ``sum_ab D[a,b] u^a v^b`` (float64, host)."""
+    C = np.asarray(C, np.float64)
+    I, J = C.shape
+    D = np.zeros((I, J), np.float64)
+    for i in range(I):
+        for j in range(J):
+            if C[i, j] == 0.0:
+                continue
+            for a in range(i + 1):
+                ca = math.comb(i, a) * x0 ** (i - a) * sx ** a
+                for b in range(j + 1):
+                    D[a, b] += C[i, j] * ca * math.comb(j, b) * y0 ** (j - b) * sy ** b
+    return D
+
+
+def make_local_poly(model, sca, order):
+    """Host float64 SCA-local polynomial coefficients for :func:`trace_sca`.
+
+    Returns float32 JAX arrays with the shapes of the ``poly`` coefficients:
+
+    * ``X``, ``Y`` [map_i, map_j]: reference trace offset from the SCA
+      reference pixel in pixels, ``(xmpa_ref - xcen) * plate_scale`` (and y),
+      as polynomials in ``u, v``;
+    * ``C`` [crv_i, crv_j, crv_k], ``D`` [ids_i, ids_j, ids_k]: the curvature
+      and inverse-dispersion coefficients (mm, as before) as polynomials in
+      ``u, v``.
+    """
+    det = model.detmod
+    xc, yc = model.coords.get_sca_center(sca=sca)
+    ps = float(det["plate_scale"])
+    pix = float(det["pixel_scale"])
+    # sca_to_fpa: xfpa = (xc*ps - (xsca - crpix1)) * pix/3600 = xf0 + s*u
+    xf0 = float(xc) * ps * pix / 3600.0
+    yf0 = float(yc) * ps * pix / 3600.0
+    s = LOCAL_SCALE * pix / 3600.0
+    b = model.beam_coeffs[order]
+    X = _shift_poly2d(b["X_ij"], xf0, s, yf0, s)
+    Y = _shift_poly2d(b["Y_ij"], xf0, s, yf0, s)
+    X[0, 0] -= xc
+    Y[0, 0] -= yc
+    X *= ps
+    Y *= ps
+    C = np.stack([_shift_poly2d(c, xf0, s, yf0, s) for c in b["C_ijk"]])
+    D = np.stack([_shift_poly2d(d, xf0, s, yf0, s) for d in b["D_ijk"]])
+    f32 = lambda a: jnp.asarray(a, jnp.float32)
+    return {"X": f32(X), "Y": f32(Y), "C": f32(C), "D": f32(D)}
+
+
+def _poly2(C, u, v):
+    """``sum_ab C[..., a, b] u^a v^b`` for C [L..., A, B]; result [shape(u, v), L...].
+
+    Horner in a fixed order with elementwise ops only (vectorised over the
+    leading coefficient axes L). No ``dot_general`` (so no autotuned GEMM
+    choice, see RESULTS_determinism) and no reduction (whose association
+    order XLA may pick per array shape, which broke the bit-identity of
+    sharded vs single-device runs)."""
+    lead = C.ndim - 2
+    u = jnp.asarray(u)
+    v = jnp.asarray(v)
+    uu = u.reshape(u.shape + (1,) * lead)
+    vv = v.reshape(v.shape + (1,) * lead)
+    A, B = C.shape[-2], C.shape[-1]
+    out = None
+    for a in range(A - 1, -1, -1):
+        row = C[..., a, B - 1] + jnp.zeros_like(vv)
+        for b in range(B - 2, -1, -1):
+            row = row * vv + C[..., a, b]
+        out = row if out is None else out * uu + row
+    return out
+
+
+def position_mode(mode=None):
+    """Resolve the trace position mode: argument, else the
+    ``ROMAN_DISPERSER_POSITIONS`` environment variable, else ``"local"``."""
+    mode = mode or os.environ.get("ROMAN_DISPERSER_POSITIONS") or "local"
+    if mode not in POSITION_MODES:
+        raise ValueError(f"position mode {mode!r} not in {POSITION_MODES}")
+    return mode
+
+
+def trace_sca(payload, xsca, ysca, wavelength, mode=None):
+    """Dispersed SCA position of a source at (xsca, ysca) and wavelength(s).
+
+    Same result as ``mpa_to_sca(trace_beam(sca_to_fpa(...)))`` but evaluated
+    in SCA-local coordinates (see the comment above ``LOCAL_SCALE``), which
+    cuts the float32 position error ~10x (p99 ~2.5e-4 px instead of
+    ~2e-3 px). Inputs broadcast elementwise; the output has their broadcast
+    shape. Jittable and differentiable.
+
+    ``mode="legacy"`` (or ``ROMAN_DISPERSER_POSITIONS=legacy``, read at trace
+    time) selects the original chain; payloads without a ``local`` entry
+    always use it.
+    """
+    if position_mode(mode) == "legacy" or "local" not in payload:
+        xs, ys, wl = jnp.broadcast_arrays(jnp.asarray(xsca), jnp.asarray(ysca),
+                                          jnp.asarray(wavelength))
+        shape = xs.shape
+        xf, yf = sca_to_fpa(payload, xs.reshape(-1), ys.reshape(-1))
+        xm, ym = trace_beam(payload, xf, yf, wl.reshape(-1))
+        xo, yo = mpa_to_sca(payload, xm, ym)
+        return xo.reshape(shape), yo.reshape(shape)
+    loc = payload["local"]
+    det = payload["det"]
+    c1, c2 = det["crpix1"], det["crpix2"]
+    u = (c1 - xsca) * (1.0 / LOCAL_SCALE)
+    v = (ysca - c2) * (1.0 / LOCAL_SCALE)
+    wl_ref = payload["wl"]["reference"]
+    if payload["wl"]["transform"] == "linear":
+        w = wavelength - wl_ref
+    elif payload["wl"]["transform"] == "log":
+        w = jnp.log10(wavelength / wl_ref)
+    else:
+        raise ValueError(f"Invalid wavelength transform: {payload['wl']['transform']}")
+    ids = _poly2(loc["D"], u, v)             # [..., ids_i] (mm)
+    crv = _poly2(loc["C"], u, v)             # [..., crv_i] (mm)
+    dely = ids[..., -1]
+    for i in range(ids.shape[-1] - 2, -1, -1):
+        dely = dely * w + ids[..., i]
+    delx = crv[..., -1]
+    for i in range(crv.shape[-1] - 2, -1, -1):
+        delx = delx * dely + crv[..., i]
+    ps = det["plate_scale"]
+    xo = c1 - (_poly2(loc["X"], u, v) + delx * ps)
+    yo = c2 + (_poly2(loc["Y"], u, v) + dely * ps)
+    return jnp.broadcast_arrays(xo, yo)
 
 
 # -------- coordinate transforms --------
@@ -414,6 +691,12 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
     # displaced every source in the 2026-07 SSC line-grid package by a median
     # 1.84 px and up to 7.08 px. The same op on CPU is exact, so no CPU-only
     # test can see it. Note `@` takes no precision argument -- jnp.matmul does.
+    if _elementwise():
+        # Same two products and one add per output as the 2x2 matmul, as a
+        # plain fusion (no autotuned GEMM; see "Position contractions").
+        xfpa = -(rot_matrix[0, 0] * xy[0] + rot_matrix[0, 1] * xy[1])
+        yfpa = -(rot_matrix[1, 0] * xy[0] + rot_matrix[1, 1] * xy[1])
+        return xfpa, yfpa
     xy = jnp.matmul(rot_matrix, xy, precision='highest')
     xfpa = -xy[0, :]
     yfpa = -xy[1, :]
@@ -443,6 +726,43 @@ def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
     """
     dx, dy = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
     return get_fpa_pos_from_offsets(dx, dy, pointing_pa)
+
+
+# ---------------------------------------------------------------------------
+# Undispersed SCA positions in float64 (host)
+# ---------------------------------------------------------------------------
+
+
+def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload):
+    """Undispersed SCA position of sky sources, float64 on the host.
+
+    The production driver used to compute this as ``fpa_to_sca`` of the
+    float32 FPA position (:func:`get_fpa_pos`), which rounds the absolute FPA
+    degrees (~0.3 deg) to ~1e-3 px. Here the tangent-plane offsets, the PA
+    rotation and the FPA -> SCA map are all float64 NumPy (with the payload's
+    float64 ``host`` constants when present); cast the result to float32 only
+    at the end (<= 1.2e-4 px).
+
+    Returns:
+        xsca, ysca: float64 NumPy arrays (1-indexed FITS pixels)
+    """
+    xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
+    theta = np.deg2rad(np.float64(pointing_pa) + 180.0 + FOCAL_PA_DEG)
+    c, s = np.cos(theta), np.sin(theta)
+    xfpa = -(c * xi - s * eta)
+    yfpa = -(s * xi + c * eta)
+    det = payload["host"] if "host" in payload else payload["det"]
+    return _fpa_to_sca_f64(det, xfpa, yfpa)
+
+
+def _fpa_to_sca_f64(det, xfpa, yfpa):
+    """float64 NumPy :func:`fpa_to_sca` (host reference)."""
+    pixel_scale = float(det["pixel_scale"])
+    plate_scale = float(det["plate_scale"])
+    xcen, ycen = (float(v) for v in det["xy_center"])
+    dx = xfpa * 3600.0 / pixel_scale - xcen * plate_scale
+    dy = yfpa * 3600.0 / pixel_scale - ycen * plate_scale
+    return -dx + float(det["crpix1"]), dy + float(det["crpix2"])
 
 
 # -------- polynomial functions --------
@@ -475,8 +795,10 @@ def get_mpa_coords(payload, xfpa, yfpa):
     Y_ij = payload["poly"]["Y_ij"]
     
     # Evaluate 2D polynomials using einsum (more efficient than matmul + diagonal)
-    xmpa = jnp.einsum('ni,ij,nj->n', x_powers, X_ij, y_powers, precision='highest')
-    ympa = jnp.einsum('ni,ij,nj->n', x_powers, Y_ij, y_powers, precision='highest')
+    if _horner():
+        return _horner2d(xfpa, yfpa, X_ij), _horner2d(xfpa, yfpa, Y_ij)
+    xmpa = _poly2d(x_powers, X_ij, y_powers)
+    ympa = _poly2d(x_powers, Y_ij, y_powers)
     
     return xmpa, ympa
 
@@ -504,7 +826,10 @@ def get_trace_coeffs(payload, xfpa, yfpa):
     # Compute crv[i, n] using einsum: sum over j,k for each i,n
     # Original: x @ C_ijk @ y.T -> [n,i,n], then diagonal(axis1=1,axis2=2) -> [n,i], then transpose -> [i,n]
     # Einsum: directly compute shape [i, n]
-    crv = jnp.einsum('nj,ijk,nk->in', x_powers_crv, C_ijk, y_powers_crv, precision='highest')
+    if _horner():
+        return (_horner2d(xfpa, yfpa, payload["poly"]["C_ijk"]),
+                _horner2d(xfpa, yfpa, payload["poly"]["D_ijk"]))
+    crv = _poly2d_coeffs(x_powers_crv, C_ijk, y_powers_crv)
     
     # Inverse dispersion coefficients (D_ijk)
     ids_j = payload["poly"]["ids_j"]
@@ -515,7 +840,7 @@ def get_trace_coeffs(payload, xfpa, yfpa):
     D_ijk = payload["poly"]["D_ijk"]  # [i, j, k]
     
     # Compute ids[i, n] using einsum
-    ids = jnp.einsum('nj,ijk,nk->in', x_powers_ids, D_ijk, y_powers_ids, precision='highest')
+    ids = _poly2d_coeffs(x_powers_ids, D_ijk, y_powers_ids)
     
     return crv, ids
 
@@ -556,11 +881,15 @@ def trace_beam(payload, xfpa, yfpa, wavelength):
     # Compute dely: sum over i of ids[i] * wl^i
     ids_i = payload["poly"]["ids_i"]
     wl_powers = wl[:, jnp.newaxis] ** jnp.arange(ids_i)  # [n, i]
-    dely = jnp.einsum('ni,in->n', wl_powers, ids, precision='highest')
+    if _horner():
+        dely = _horner1d(wl, list(ids))
+        delx = _horner1d(dely, list(crv))
+        return xmpa_ref + delx, ympa_ref + dely
+    dely = _poly1d(wl_powers, ids)
 
     # Compute delx: sum over i of crv[i] * dely^i
     crv_i = payload["poly"]["crv_i"]
     dely_powers = dely[:, jnp.newaxis] ** jnp.arange(crv_i)  # [n, i]
-    delx = jnp.einsum('ni,in->n', dely_powers, crv, precision='highest')
+    delx = _poly1d(dely_powers, crv)
     
     return xmpa_ref + delx, ympa_ref + dely

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Results change (positions):** dispersed positions now come from an
+SCA-local float32 trace and float64 source positions, with the position
+polynomials evaluated by Horner (see *Changed*). Images move by sub-ulp
+position shifts, so floor-deposit frames flip pixel boundaries: the golden
+frames are re-blessed as golden-frames-v4.
+
 ### Fixed
 - **No more -1 counts in ISIM.** `jax.random.poisson` returns -1 for a
   negative or NaN rate (NumPy raises), and FFT round-off leaves small negative
@@ -208,6 +214,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- **Float32 positions without large intermediates**
+  (`optical_model_jax.make_local_poly`, `trace_sca`, `get_sca_pos_f64`).
+  The old chain `sca_to_fpa -> trace_beam -> mpa_to_sca` carried absolute
+  FPA degrees and MPA millimetres in float32 and subtracted the SCA centre
+  at the end, and the driver's source positions were `fpa_to_sca` of
+  float32 FPA degrees: dispersed positions were off by 1-7e-4 px (median,
+  up to 4.5e-3 px), about 1.3e-3 of the peak in a full SCA frame. The
+  payload now carries the polynomials re-expanded on the host in float64
+  around the SCA reference pixel (`payload["local"]`), and source
+  positions are computed in float64 on the host. Frame error against a
+  float64 run: 1.2-1.5e-4 of peak; runtime unchanged.
+  `ROMAN_DISPERSER_POSITIONS=legacy` keeps the old path.
+- **Position polynomials by Horner** (`POSITION_CONTRACTION = "horner"`).
+  XLA:GPU autotunes small einsums per compile, which moved sources by 1-2
+  ulp between fresh compiles. The fixed-order elementwise Horner evaluation
+  is deterministic across compiles, more accurate and slightly faster.
+  `ROMAN_DISPERSER_POSITION_CONTRACTION=einsum` (or `elementwise`) selects
+  the other forms.
 - **API change: `pipeline.run_star_batch` and `run_galaxy_batch` donate
   their `output` accumulator** (`donate_argnames=("output",)`), so XLA
   updates the 67 MB detector image in place instead of keeping a second
