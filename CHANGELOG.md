@@ -167,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `deposit_stack_native`), `psf_model.interpolate_psf_spatial(grid_key=)`,
   FITS cards `DEPOSIT` / `DEPDLAM<order>` and meta keys `deposit`,
   `deposit_dlam_angstroms` (per order), `hoist_star_psf`.
+- **Scene linear operator** (`roman_disperser.linear_operator.SceneOperator`,
+  new module, nothing existing changed): the dispersed image of a fixed set
+  of stars and Sersic galaxies on one SCA as a matrix-free linear map of
+  their spectra (per-sample or a piecewise-linear basis), with `forward`
+  (A), `transpose` (A^T via `jax.linear_transpose`; `transpose_vjp` via
+  `jax.vjp`) and `render`
+  with differentiable position offsets. Sources are looped with `lax.scan`
+  (checkpointed body), so reverse mode works. Forward matches
+  `make_batched_*_fori` bit for bit; the adjoint identity holds to f32
+  precision. Needs `deposit="interp"` for position gradients.
 
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
