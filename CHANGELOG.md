@@ -277,6 +277,17 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- `deposit="interp"` reads an **extended phase table** (phases 0..os per
+  axis, phase os being phase 0 one native pixel higher): one contiguous
+  block per sample, blended with 8 weights, instead of four phase gathers
+  and the placement of the wrapped taps. It is the same deposit, regrouped:
+  images agree with the previous computation to float32 summation order. It
+  is used from 1000 deposit samples per source (grism orders 1 and 2 at the
+  default rebinning); below that, and as `deposit="interp_gather"`, the
+  previous computation runs on the standard table, an exact slice of the
+  extended one.
+- The default deposit chunk is 8000 samples on GPU (2000 on CPU, as
+  before); `ROMAN_DISPERSER_CHUNK_SIZE` overrides it.
 - **Exact PSF caches** (`psf_model.get_or_make_psf_payload`,
   `find_psf_cache_file`). Cache names carry the STPSF version,
   `..._os4_stpsf2.3.1.npz`, plus `_ipc` for caches with IPC in the PSF and the
