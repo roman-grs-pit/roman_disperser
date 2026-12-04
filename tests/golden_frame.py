@@ -102,6 +102,16 @@ Version history
   exactly. jax 0.7.2 -> 0.11.2 adds only f32 rounding (<=1.9e-7 of peak on
   CPU), so these frames serve both. Measurements are in the research log,
   thread v0.16-release.
+* ``golden-frames-v4`` — blessed after the position-precision work (CPU and
+  ``gpu-l40s``). Positions now come from the SCA-local float32 trace with
+  float64 host source positions (``omj.trace_sca``), and the position
+  polynomials use a GEMM-free Horner evaluation. Against a float64 run the
+  float32 frame error drops from ~1.3e-3 to ~1.4e-4 of peak. The golden
+  scene uses the floor deposit, so the sub-ulp position changes flip pixel
+  boundaries: up to 2.8e-2 of peak per pixel vs v3 (CPU and L40S vs
+  a10g alike), total flux unchanged to <=4.6e-9 (CPU) / 1.6e-8 (GPU). CPU vs
+  L40S within v4: <=7.7e-3 of peak, flux <=1.3e-8. jax 0.11.2, Bouchet,
+  2026-12-04 (no a10g frames in this version; L40S is the GPU reference).
 
 Regenerating (only for an *intentional* results change) — once per backend,
 on the deterministic CPU and on the production GPU (a10g)::
@@ -142,7 +152,7 @@ from roman_disperser.pipeline import (
 # The pinned reference version. Bumping this is a *results-changing* act:
 # do it only together with publishing the regenerated frames as a
 # roman_disperser_data release of the same name (see module docstring).
-GOLDEN_VERSION = "golden-frames-v3"
+GOLDEN_VERSION = "golden-frames-v4"
 
 SCA = 1  # matches all perf/benchmark work (bench_deposit.py, the workbench runs)
 
