@@ -128,6 +128,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them against `baselines/cpu.json`; the absolute gate also covers the
   star / galaxy rows a baseline lists (`ms_per_src`). New
   `benchmarks/compare.py` prints two or more results side by side.
+- **Per-order brightness cut** (`--order-mag-limits 0:24,2:24` / config
+  `order_mag_limits: {"0": 24, "2": 24}`; `pipeline.parse_order_mag_limits`,
+  `order_mag_limits_by_order`, `apply_order_mag_limits`, `flux_to_ab_mag`):
+  in a limited order only sources with F158 AB mag <= limit are dispersed
+  (catalog column `F158`, maggies, stars and galaxies). Applied per SCA with
+  the on-detector selection, before the galaxy SEDs are read, and also to the
+  records of SCAs kept on resume. FITS cards `ORDMAG<order>`, meta key
+  `order_mag_limits`, and `stars_mag_cut` / `galaxies_mag_cut` in the
+  per-order `source_counts`. Off by default: the output without it is
+  unchanged.
 
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
