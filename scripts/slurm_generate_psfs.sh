@@ -9,6 +9,8 @@
 # Submit (element defaults to grism; pass prism explicitly):
 #   sbatch scripts/slurm_generate_psfs.sh
 #   sbatch --export=ALL,ELEMENT=prism scripts/slurm_generate_psfs.sh
+# Arguments go to generate_psf_caches.py, e.g. for another node grid:
+#   sbatch scripts/slurm_generate_psfs.sh --psf-grid 5x5 --psf-grid-bounds 50,4050,202,4088
 #
 # Ported from the prism branch (where it generated the 18 PRISM caches on
 # cpun-2xlg in ~35 min); made element-aware in the prism merge. The time
@@ -38,6 +40,9 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export OMP_NUM_THREADS=1
 
+# generate_psf_caches.py refuses to run without it; fail before launching 18.
+: "${STPSF_PATH:?STPSF_PATH must point at the stpsf-data-2.3.0 package (see INSTALL.md)}"
+
 # Shared vendored data dir if set, else the checkout's data/
 CACHE_DIR=${CACHE_DIR:-${ROMAN_DISPERSER_DATA:-data}/psf_cache}
 mkdir -p "$CACHE_DIR"
@@ -56,6 +61,7 @@ META=scripts/slurm-meta-psf/${SLURM_JOB_ID}.env
   echo "GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)"
   echo "TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "CACHE_DIR=${CACHE_DIR}"
+  echo "STPSF_PATH=${STPSF_PATH}"
 } > "$META"
 
 echo "Starting 18 parallel PSF cache generators (${ELEMENT}) on $(hostname)"
@@ -72,6 +78,7 @@ for i in $(seq -f '%02g' 1 18); do
     --element "$ELEMENT" \
     --workers 1 \
     --cache-dir "$CACHE_DIR" \
+    "$@" \
     > "$LOG" 2>&1 &
   pids+=($!)
 done

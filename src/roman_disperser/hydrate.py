@@ -86,6 +86,11 @@ ASSETS = {
 
 # Bootstrap fallback used only when the remote manifest is unavailable. The
 # remote manifest in roman_disperser_data is the source of truth.
+# TODO(psf-v2): point "psf" / "psf_prism" at "psf-v2" / "psf-prism-v2" and
+# "golden_frames" at the matching golden frames once those releases are
+# published (the STPSF 2.3.1 caches). Until then hydrate delivers the 2.1.0
+# caches, which runs use only with ROMAN_DISPERSER_ALLOW_PSF_FALLBACK=1, and the
+# golden test skips when its GOLDEN_VERSION is not present.
 DEFAULT_MANIFEST = {
     "optical_model": "optical-model-v0.8",
     "sensitivities": "sensitivities-v1",
@@ -250,6 +255,10 @@ def hydrate_asset(asset, tag, base, sca=None, force=False, dry_run=False,
             got += 1
             print(f"    [{i}/{len(files)}] {name}")
     print(f"    {got} downloaded, {len(files) - got} already present -> {out}")
+    # TEMPORARY: remove once the 54 caches are regenerated on the cluster
+    if asset.key in ("psf", "psf_prism") and tag in ("psf-v1", "psf-prism-v1"):
+        print(f"    note: {tag} has old STPSF 2.1.0 files, which runs use only "
+              f"with ROMAN_DISPERSER_ALLOW_PSF_FALLBACK=1 (see INSTALL.md)")
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**PSF caches target STPSF 2.3.1 and runs need the exact file.** STPSF 2.3.1
+applies the field-dependent Zernikes before the WFI pupil inversion (STPSF
+#196; plain 2.3.0 applied them mirrored); the data package stays
+`stpsf-data-2.3.0`. Caches made with 2.3.1 change results: the PSF has charge
+diffusion, 6 mas jitter and the Phase C optical model. **Temporary:** until the
+2.3.1 caches are released, the hydrated `psf-v1` / `psf-prism-v1` caches (STPSF
+2.1.0) load only with `ROMAN_DISPERSER_ALLOW_PSF_FALLBACK=1`, with a
+`PSFCacheVersionWarning` per file, and give the same images as before.
+
 **Results change (positions):** dispersed positions now come from an
 SCA-local float32 trace and float64 source positions, with the position
 polynomials evaluated by Horner (see *Changed*). Images move by sub-ulp
@@ -113,10 +122,8 @@ are unaffected by this change.
 - **No more silent PSF cache regeneration.** When a PSF cache is missing or
   invalid, `psf_model.get_or_make_psf_payload` now gives a `RuntimeWarning`
   naming the file before it generates a new grid with the local STPSF (before,
-  only a `print` behind `verbose`). With the new environment variable
-  `ROMAN_DISPERSER_REQUIRE_PSF_CACHE` set, it raises `FileNotFoundError`
-  instead, for runs that must use the vendored caches. `force_regenerate=True`
-  works as before, without a warning.
+  only a `print` behind `verbose`). (Superseded below: runs now need the
+  exact cache and never generate implicitly.)
 - **Resume re-renders incomplete FITS products.** An existing SCA FITS was
   skipped whatever its state, so a file cut short by an interrupted run
   stayed truncated. It is now skipped only if it opens and has MODEL and
@@ -222,6 +229,44 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- **Exact PSF caches** (`psf_model.get_or_make_psf_payload`,
+  `find_psf_cache_file`). Cache names carry the STPSF version,
+  `..._os4_stpsf2.3.1.npz`, plus `_ipc` for caches with IPC in the PSF and the
+  node range when it is not the full detector
+  (`..._4x4x56_x50-4050_y202-4088_...`). A run loads the exact file or raises
+  `PSFCacheNotFoundError` (a `FileNotFoundError`) with the command that makes
+  it and the other files found; an exact-named file whose metadata disagrees
+  (version, `add_ipc`, node positions, wavelengths, oversample, FOV, detector,
+  filter) counts as wrong. The driver checks all its caches before loading the
+  catalog.
+- **Removed: implicit generation.** Generation needs `allow_generate=True` or
+  `force_regenerate=True`, also with `cache_dir=None`; `make_psf_payload` still
+  always generates. `ROMAN_DISPERSER_REQUIRE_PSF_CACHE` is gone: this is the
+  default now.
+- **Default PSF nodes inside the aberration field-point hull**: 4x4 nodes over
+  x 50-4050, y 202-4088 (FITS SCA coordinates) instead of the full detector,
+  so every node lies where STPSF's grism and prism aberrations are defined, on
+  all 18 SCAs. `--psf-grid NXxNY` and `--psf-grid-bounds XMIN,XMAX,YMIN,YMAX`
+  on `generate_psf_caches.py` and `build_dispersed_image.py`, config keys
+  `psf_grid` and `psf_grid_bounds`; loaded node positions are checked against
+  the request.
+- **Each detector's own high-frequency WFE map.** STPSF 2.3.0 keeps WFI01's map
+  on every detector; cache generation now sets the detector's map explicitly.
+- **Provenance in every STPSF cache**: STPSF source and `git describe`,
+  stpsf-data version, optical plane order and SCA-to-STPSF offset. Generation
+  refuses plain STPSF 2.3.0 (inversion before the aberrations); loading refuses
+  an exact-named cache without or with other provenance.
+- `add_ipc` on every generation path and `--add-ipc / --no-add-ipc` on
+  `generate_psf_caches.py`, default off, stored in the npz. romanisim >=
+  0.16.0 applies IPC in `make_l1`, so a PSF with IPC would count it twice.
+- `PSFCacheVersionWarning` on load (older than the target, no version, name
+  and metadata disagree, IPC state unknown, differing from the installed
+  STPSF), once per file and message. Loading a cache no longer imports STPSF.
+  Generation refuses an STPSF older than the target and an unset `STPSF_PATH`.
+- Cache generation builds the STPSF optical system once per position (1.55x
+  faster, bit-identical). `make_gaussian_psf_cache.py` marks its output
+  `psf_source = gaussian`; caches from parallel generation record
+  `stpsf_filter`.
 - **Float32 positions without large intermediates**
   (`optical_model_jax.make_local_poly`, `trace_sca`, `get_sca_pos_f64`).
   The old chain `sca_to_fpa -> trace_beam -> mpa_to_sca` carried absolute

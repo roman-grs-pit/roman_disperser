@@ -51,6 +51,10 @@ pixi run hydrate                  # fetch vendored reference data (~6.5 GB)
 pytest -q tests -m "not slow"
 ```
 
+**STPSF for PSF caches.** The caches are made with official STPSF 2.3.1 and the `stpsf-data-2.3.0`
+package (see `INSTALL.md`). Generation checks the optical-plane order, the stpsf-data version and the
+SCA-to-STPSF offset, and records them in each cache.
+
 ## Quick Start
 
 ```python
@@ -71,6 +75,10 @@ psf_payload = psf_model.get_or_make_psf_payload(
     detector="WFI05", order="1", element=element,
     cache_dir=str(paths.psf_cache_dir()),
 )
+
+# This needs the exact cache for the target STPSF version; the error names the
+# command that makes it. The hydrated caches are still the older STPSF 2.1.0 ones:
+# use them with ROMAN_DISPERSER_ALLOW_PSF_FALLBACK=1 for now (see INSTALL.md).
 
 # Create a JIT-compiled star disperser
 disperse = star_disperser.make_star_disperser(psf_payload, optical_payload)
