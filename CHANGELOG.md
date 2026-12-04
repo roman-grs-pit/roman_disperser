@@ -138,6 +138,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `order_mag_limits`, and `stars_mag_cut` / `galaxies_mag_cut` in the
   per-order `source_counts`. Off by default: the output without it is
   unchanged.
+- **Interpolating deposit** (`deposit="interp"` on `make_star_disperser`,
+  `make_galaxy_disperser`, `disperse_star_psf`, `disperse_galaxy`,
+  `deposit_stack_native`; `--deposit` / config `deposit` in
+  `build_dispersed_image.py`). Opt-in, like the next two items: the
+  defaults (`deposit="floor"`, no rebinning, no hoist) reproduce the
+  previous output bit for bit, so golden-frames-v3 still apply. Two-tap interpolation between adjacent
+  phase-binned stamps per axis, combined into one (n+1)² stamp per
+  wavelength: the exact sub-pixel box-overlap deposit of the oversampled
+  stamp. Removes the ±1/8 px per-wavelength placement quantisation, the
+  0.5-2.4 % rms continuum ripple of point sources and the zero position
+  gradients; flux-conserving. ~1.7x the floor deposit cost on CPU at
+  the same sampling.
+- **Count rebinning before the deposit** (`pipeline.rebin_counts`,
+  `sed_rebin` on `make_batched_*_fori`, `--rebin-dlam` / config
+  `rebin_dlam`). Sums `spectrum*sens*dlam` over groups of samples and
+  deposits at the bin centre. The spacing is one value for every order or
+  per order (`--rebin-dlam 0:4,1:4,2:2`, config `rebin_dlam: {"0": 4,
+  "1": 4, "2": 2}`; `pipeline.sed_rebin_factors`). Interp with 4/4/2 Å costs
+  about the same as floor at 2 Å. Keep order 2 at 2 Å: at ~5.4 Å/px a 4 Å
+  bin is 0.73 px and blurs narrow lines by up to 5 % of their peak.
+- **Star PSF hoist** (`make_star_disperser(hoist_psf=True)`,
+  `--hoist-star-psf` / config `hoist_star_psf`): phase-bins the PSF grid
+  nodes once per (SCA, order) (`star_disperser.bin_psf_grid`) and blends the
+  binned nodes per star. Same result up to f32 rounding; +1 PSF grid of
+  device memory per order.
+- `star_disperser.bin_stack_phases` / `deposit_binned` (the two halves of
+  `deposit_stack_native`), `psf_model.interpolate_psf_spatial(grid_key=)`,
+  FITS cards `DEPOSIT` / `DEPDLAM<order>` and meta keys `deposit`,
+  `deposit_dlam_angstroms` (per order), `hoist_star_psf`.
 
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
@@ -182,6 +211,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accumulator, now rebind it. The factory-level `disperse_star_jit`/
   `disperse_galaxy_jit` are not donated. Peak memory on CPU drops by
   45-185 MB; run time and output are unchanged (bit-identical).
+- `.payload_args` of the factory dispersers is now
+  `(arrays, static, chunk_size, deposit)`.
 
 ## [0.16.0] - 2026-10-27
 
