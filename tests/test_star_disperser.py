@@ -680,7 +680,7 @@ class TestDepositStackNativeSizes:
         out = jnp.zeros(self.SHAPE, dtype=jnp.float32)
         got = star_disperser.deposit_stack_native(
             stack, grid_wl, wavelengths, flux, x_disp, y_disp, out,
-            oversample=oversample, chunk_size=chunk_size)
+            oversample=oversample, chunk_size=chunk_size, deposit="floor")
         want = _reference_deposit_f64(
             stack, grid_wl, wavelengths, flux, x_disp, y_disp,
             self.SHAPE, oversample)
@@ -724,7 +724,7 @@ class TestDepositStackNativeSizes:
         out = jnp.zeros(self.SHAPE, dtype=jnp.float32)
         got = star_disperser.deposit_stack_native(
             stack, grid_wl, wavelengths, flux, x_disp, y_disp, out,
-            oversample=2, chunk_size=2)
+            oversample=2, chunk_size=2, deposit="floor")
         want = _reference_deposit_f64(
             stack, grid_wl, wavelengths, flux, x_disp, y_disp,
             self.SHAPE, 2)
@@ -778,7 +778,7 @@ class TestDepositChunkPadding:
         for cs in sorted({1, 2, chunk_size, n_wl - 1, n_wl, 3 * n_wl}):
             got = star_disperser.deposit_stack_native(
                 *args, jnp.zeros(self.SHAPE, jnp.float32),
-                oversample=4, chunk_size=cs)
+                oversample=4, chunk_size=cs, deposit="floor")
             # chunk_size >= n_wl is one unpadded chunk, chunk_size 1 one
             # sample per chunk: every chunking must give the same pixels.
             np.testing.assert_array_equal(

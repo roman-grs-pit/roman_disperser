@@ -13,6 +13,14 @@ polynomials evaluated by Horner (see *Changed*). Images move by sub-ulp
 position shifts, so floor-deposit frames flip pixel boundaries: the golden
 frames are re-blessed as golden-frames-v4.
 
+**Results change by default:** the driver now runs the interpolating deposit
+with per-order count rebinning (40 / 4 / 2 Å in grism orders 0 / 1 / 2) and
+the star PSF hoist (see *Changed*). `--deposit floor --rebin-dlam none
+--no-hoist-star-psf` (config `deposit: floor`, `rebin_dlam: none`,
+`hoist_star_psf: false`) reproduces the previous output bit for bit. The
+golden-frame test passes these floor settings explicitly, so its references
+are unaffected by this change.
+
 ### Fixed
 - **No more -1 counts in ISIM.** `jax.random.poisson` returns -1 for a
   negative or NaN rate (NumPy raises), and FFT round-off leaves small negative
@@ -232,6 +240,19 @@ frames are re-blessed as golden-frames-v4.
   is deterministic across compiles, more accurate and slightly faster.
   `ROMAN_DISPERSER_POSITION_CONTRACTION=einsum` (or `elementwise`) selects
   the other forms.
+- **Production deposit defaults** (`build_dispersed_image.py`:
+  `DEFAULT_DEPOSIT = "interp"`, `DEFAULT_REBIN_DLAM = {"0": 40, "1": 4,
+  "2": 2}`, `DEFAULT_HOIST_STAR_PSF = True`; CLI, config and
+  `setup_pipeline` / `build_dispersed_image` defaults are None = these).
+  `--rebin-dlam none` (config `rebin_dlam: none`, or `ORDER:none` per order)
+  switches rebinning off, `--no-hoist-star-psf` the hoist. Default spacings
+  round down to a multiple of the catalog spacing; explicit ones must be
+  exact multiples. The library default `deposit` of `make_star_disperser`,
+  `make_galaxy_disperser`, `disperse_star_psf`, `disperse_galaxy`,
+  `deposit_stack_native`, `deposit_binned` and `run_*_batch` is now
+  `"interp"` too; the low-level functions keep `sed_rebin=1` and
+  `hoist_psf=False` (rebinning and the hoist are per-run choices of the
+  driver). The per-order brightness cut stays off by default.
 - **API change: `pipeline.run_star_batch` and `run_galaxy_batch` donate
   their `output` accumulator** (`donate_argnames=("output",)`), so XLA
   updates the 67 MB detector image in place instead of keeping a second
