@@ -199,6 +199,54 @@ are unaffected by this change.
   `make_batched_*_fori` bit for bit; the adjoint identity holds to f32
   precision. Needs `deposit="interp"` for position gradients.
 
+- **Reverse-mode autodiff through the production batch loops.**
+  `pipeline.run_star_batch` / `run_galaxy_batch` loop over the static batch
+  length with a `jax.checkpoint`-ed `lax.scan` instead of a `fori_loop` with
+  the traced `n_sources` as trip count (a `while_loop`, which has no
+  transpose). `jax.grad` / `jax.vjp` of the image with respect to spectra,
+  positions (with `deposit="interp"`) and galaxy images now work through
+  them; the checkpoint keeps the transpose's memory per source, not per
+  batch. Padded rows take the identity branch of a `lax.cond`; the trace
+  positions (and galaxy Jacobians) are evaluated outside it, because XLA:CPU
+  rounds the trace polynomials differently inside a conditional branch.
+  Forward images are bit for bit those of the `fori_loop`, and `output` is
+  still donated. `disperse_star_psf` takes optional precomputed `dispersed`
+  positions, `disperse_galaxy` / `prepare_galaxy_images` an optional
+  `geometry` (new `galaxy_disperser.galaxy_trace_geometry`) and `dispersed`.
+  New `tests/test_batch_autodiff.py`.
+- **Segment render** (`roman_disperser.segment_render`, opt-in): per
+  wavelength node, the counts are laid along the trace as an oversampled line
+  image, FFT-convolved with the node's PSF (stars) or PSF and warped galaxy
+  image (galaxies), binned to native pixels and added to the detector. With
+  every PSF grid wavelength as a node this is the interp deposit regrouped;
+  fewer nodes coarsen the PSF's wavelength model (12 nodes: within ~3e-4 of
+  the peak of the deposit). `psf_at="landing"` looks the PSF up at each
+  node's trace position instead of the direct-image position. Driver:
+  `--segment-render N`, `ORDER:N,...` or per source kind
+  (`"galaxy=12;star=none"`), and `--segment-psf-at {source,landing}`; batch
+  keys `segment_render`, `segment_psf_at`. Recorded as `SEGNODE<o>` (or
+  `SEGSTR<o>` / `SEGGAL<o>`) and `SEGPSFAT` header cards and in the meta YAML.
+- **Deterministic accumulation** (`roman_disperser.accumulate`, opt-in):
+  every source is rendered into its own window (production deposit or segment
+  render) and the windows are added to the frame in a fixed order, so a GPU
+  frame is the same from run to run (bit-identical with
+  `XLA_FLAGS=--xla_gpu_deterministic_ops=true`). `window` mode keeps the
+  `run_*_batch` interface; `tiled` mode (`TiledDisperser`) accumulates 8x8
+  detector tiles in parallel (`lax.map`, or `shard_map` over devices; the
+  sharded program is built once) and stitches them in tile order, independent
+  of catalogue order. Reverse-differentiable. Driver `--accumulate
+  {window,tiled}` or per kind (`star=window`), batch key `accumulate`, header
+  card `ACCUM`. `ROMAN_DISPERSER_CHECK_WINDOWS=1` (or
+  `accumulate.set_window_check`) raises `WindowOverflowError` instead of
+  dropping light outside a static window.
+- `--segment-render auto` / `--accumulate auto` pick the fastest measured
+  setting per backend, source kind and order (`roman_disperser.render_strategy`):
+  on GPU galaxies take the 12-node segment render with the sequential loop
+  (2x faster in orders 0-1 on L40S, A40 and A5000) and stars the production
+  deposit; on CPU both take the 56-node segment render. `auto` asks for
+  speed; pass `window` or `tiled` for a GPU frame that is the same from run
+  to run. All of these are off by default: default output is unchanged.
+
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
   keeps the number of wavelength chunks that `chunk_size` implies but

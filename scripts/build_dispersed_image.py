@@ -95,6 +95,9 @@ except ImportError:  # numcodecs without the Blosc extension
 from roman_disperser import (
     elements, galaxy_disperser, psf_model, sersic, star_disperser,
 )
+import roman_disperser.segment_render as segrender
+import roman_disperser.accumulate as accum
+import roman_disperser.render_strategy as render_strategy
 from roman_disperser.optical_model import RomanOpticalModel
 from roman_disperser.pipeline import (
     DETECTOR_SIZE,
@@ -103,7 +106,7 @@ from roman_disperser.pipeline import (
     make_batched_star_fori, disperse_batched_stars,
     make_batched_galaxy_fori, disperse_batched_sersic_galaxies,
     parse_rebin_dlam,
-    sed_rebin_factors,
+    sed_rebin_factors, rebin_counts,
     parse_order_mag_limits, order_mag_limits_by_order,
     apply_order_mag_limits, flux_to_ab_mag,
     write_fits, fits_product_problem, write_png, write_mosaic_png, write_mosaic_from_directory,
@@ -149,6 +152,310 @@ def resolve_rebin_dlam(rebin_dlam, orders, dlam_angstroms):
                                and rebin_dlam.strip().lower() == "none"):
         return None
     return rebin_dlam
+
+
+# Source kinds the driver renders in separate batches; the render options
+# can differ per kind. Accepted spellings in --segment-render/--accumulate.
+_KIND_NAMES = {"star": "star", "stars": "star",
+               "galaxy": "galaxy", "galaxies": "galaxy"}
+
+
+def _split_kinds(text, parse_one):
+    """``"galaxy=12;star=none"`` -> ``{"galaxy": .., "star": ..}`` (parsed
+    with ``parse_one``), or None if ``text`` names no kind."""
+    if "=" not in text:
+        return None
+    out = {}
+    for item in text.split(";"):
+        if not item.strip():
+            continue
+        kind, _, value = item.partition("=")
+        name = _KIND_NAMES.get(kind.strip().lower())
+        if name is None:
+            raise ValueError(f"unknown source kind {kind.strip()!r} in "
+                             f"{text!r}; use star or galaxy")
+        out[name] = parse_one(value)
+    return out
+
+
+def _parse_segment_one(text):
+    if text is None or text.strip().lower() == "none":
+        return None
+    if text.strip().lower() == "auto":
+        return "auto"
+    if ":" not in text:
+        return int(text)
+    out = {}
+    for item in text.split(","):
+        order, _, value = item.partition(":")
+        value = value.strip()
+        out[order.strip()] = None if value.lower() == "none" else int(value)
+    return out
+
+
+def parse_segment_render(text):
+    """Parse ``--segment-render``: node count for every order (``"12"``),
+    per order (``"0:6,1:12,2:28"``; ``none`` or a missing order keeps the
+    production deposit for that order), ``auto``, or any of these per source
+    kind, ``"galaxy=12;star=none"`` (a kind left out keeps the deposit).
+    Returns None, ``"auto"``, an int, ``{order: n}`` or ``{kind: ...}``."""
+    if text is None:
+        return None
+    by_kind = _split_kinds(text, _parse_segment_one)
+    return _parse_segment_one(text) if by_kind is None else by_kind
+
+
+def _parse_accumulate_one(text):
+    t = (text or "").strip().lower()
+    if t in ("", "none"):
+        return None
+    if t not in (*accum.ACCUMULATE_MODES, "auto"):
+        raise ValueError(f"accumulate must be one of "
+                         f"{(*accum.ACCUMULATE_MODES, 'auto', 'none')}, "
+                         f"got {text!r}")
+    return t
+
+
+def parse_accumulate(text):
+    """Parse ``--accumulate``: ``window``, ``tiled``, ``auto``, ``none``, or
+    per source kind, ``"star=window;galaxy=none"`` (a kind left out keeps
+    the sequential loop)."""
+    if text is None:
+        return None
+    by_kind = _split_kinds(text, _parse_accumulate_one)
+    return _parse_accumulate_one(text) if by_kind is None else by_kind
+
+
+def _argparse_type(parse):
+    def wrapped(text):
+        try:
+            return parse(text)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+    wrapped.__name__ = parse.__name__
+    return wrapped
+
+
+# ``auto``: the fastest measured choice per (backend, source kind, order),
+# from the table in ``roman_disperser.render_strategy`` (measurements are in
+# its docstring). ``auto`` asks for speed, not determinism: pass ``window``
+# or ``tiled`` for a GPU frame sum that does not change from run to run.
+#
+# End to end, BDI SCA 5 quick mode (cluster T85b/T91, 2026-11-06,
+# jax 0.11.2), before the per-kind table:
+#
+#   ===============================  ==============  =================
+#   setting                          CPU, 16 cores   GPU, 1 x L40S
+#   ===============================  ==============  =================
+#   default (deposit, loop)          51 s            7.7 s
+#   --segment-render 12              22 s            10.4 s
+#   --segment-render 56 (CPU auto)   30 s            --
+#   --accumulate window              --              13.6-17.8 s
+#   seg 12 + window                  --              20.3 s
+#   seg 56 + window (old GPU auto)   --              21-24 s
+#   --accumulate tiled               113 s           30-45 s
+#   ===============================  ==============  =================
+AUTO_SEGMENT_NODES = render_strategy.EXACT_SEGMENT_NODES
+
+# GPU run-to-run determinism (cluster T85b, newrd det_e2e, L40S, BDI SCA 5,
+# 3 repeats): the production loop's scatter-adds are atomics, MODEL differs
+# by <= 5e-7 of peak and ~35 ISIM pixels flip; window mode fixes the frame
+# sum, leaving only the galaxy shape warp (galaxy_disperser bilinear forward
+# scatter, duplicate indices): <= 2e-10 of peak, ISIM identical. With
+# XLA_FLAGS=--xla_gpu_deterministic_ops=true (set before jax starts) both are
+# bit-identical: default 11.6 -> 18.8 s, window 15.1 -> 14.5 s. The flag
+# also moves MODEL by 1.5e-4 of peak against a run without it (both modes).
+GPU_DETERMINISTIC_FLAG = "--xla_gpu_deterministic_ops=true"
+
+
+def _is_by_kind(value):
+    return isinstance(value, dict) and value and all(
+        k in render_strategy.KINDS for k in value)
+
+
+def _per_kind(value):
+    """``{kind: value}``: a kind-keyed dict as is (absent kinds None),
+    anything else the same for both kinds."""
+    if _is_by_kind(value):
+        return {k: value.get(k) for k in render_strategy.KINDS}
+    return {k: value for k in render_strategy.KINDS}
+
+
+def _nodes_by_order(spec, orders, kind):
+    if spec is None:
+        return {str(o): None for o in orders}
+    if isinstance(spec, dict):
+        by_order = {str(k): v for k, v in spec.items()}
+        unknown = sorted(set(by_order) - {str(o) for o in orders})
+        if unknown:
+            raise ValueError(f"segment_render ({kind}) has orders {unknown} "
+                             f"not in {list(orders)}")
+        nodes = {str(o): (None if by_order.get(str(o)) is None
+                          else int(by_order[str(o)])) for o in orders}
+    else:
+        nodes = {str(o): int(spec) for o in orders}
+    for o, m in nodes.items():
+        if m is not None and m < 2:
+            raise ValueError(f"segment_render ({kind}) order {o}: need >= 2 "
+                             f"nodes")
+    return nodes
+
+
+def resolve_segment_render(segment_render, orders, psf_at="source",
+                           backend=None):
+    """``{"nodes": {kind: {order: n_nodes or None}}, "psf_at": ...}`` or None.
+
+    ``segment_render`` is None (production deposit everywhere), one node
+    count for every order, ``{order: n_nodes or None}``, ``"auto"`` (the
+    ``render_strategy`` table for ``backend``, default this machine's), or
+    ``{kind: any of these}`` per source kind (``"star"``, ``"galaxy"``; a
+    kind left out keeps the deposit). See ``roman_disperser.segment_render``.
+    """
+    if segment_render is None:
+        return None
+    if psf_at not in segrender.PSF_AT_MODES:
+        raise ValueError(f"segment psf_at must be one of "
+                         f"{segrender.PSF_AT_MODES}, got {psf_at!r}")
+    backend = jax.default_backend() if backend is None else backend
+    nodes = {}
+    for kind, spec in _per_kind(segment_render).items():
+        if spec == "auto":
+            spec = {str(o): render_strategy.strategy(
+                backend, kind, o).segment_nodes for o in orders}
+        nodes[kind] = _nodes_by_order(spec, orders, kind)
+    if all(m is None for by in nodes.values() for m in by.values()):
+        return None
+    return {"nodes": nodes, "psf_at": psf_at}
+
+
+def resolve_accumulate(accumulate, orders, backend=None):
+    """``{kind: mode or None}`` or None (the sequential loop everywhere).
+
+    ``accumulate`` is None, ``"window"``, ``"tiled"``, ``"auto"`` (the
+    ``render_strategy`` table) or ``{kind: any of these}``.
+    """
+    if accumulate is None:
+        return None
+    backend = jax.default_backend() if backend is None else backend
+    out = {}
+    for kind, mode in _per_kind(accumulate).items():
+        if mode == "auto":
+            modes = {render_strategy.strategy(backend, kind, o).accumulate
+                     for o in orders}
+            if len(modes) != 1:
+                raise ValueError(f"render_strategy table gives {kind} "
+                                 f"different accumulate modes per order "
+                                 f"{sorted(map(str, modes))}; the driver "
+                                 f"takes one per kind")
+            mode = modes.pop()
+        if mode is not None and mode not in accum.ACCUMULATE_MODES:
+            raise ValueError(f"accumulate must be one of "
+                             f"{accum.ACCUMULATE_MODES}, got {mode!r}")
+        out[kind] = mode
+    return out if any(m is not None for m in out.values()) else None
+
+
+def segment_nodes_for(segment, kind, order):
+    """Node count for one (kind, order) from a resolved ``segment`` (also
+    the older ``{"nodes": {order: n}}`` form, same for both kinds)."""
+    if segment is None:
+        return None
+    nodes = segment["nodes"]
+    if _is_by_kind(nodes):
+        nodes = nodes.get(kind) or {}
+    return nodes.get(str(order))
+
+
+def accumulate_for(accumulate, kind):
+    """Mode for one kind from a resolved ``accumulate`` (or a plain mode)."""
+    if isinstance(accumulate, dict):
+        return accumulate.get(kind)
+    return accumulate
+
+
+def segment_header_cards(segment, orders):
+    """``SEGNODE<o>`` when stars and galaxies use the same node count in an
+    order, else ``SEGSTR<o>`` / ``SEGGAL<o>``; absent = the deposit."""
+    cards = {}
+    for o in orders:
+        star = segment_nodes_for(segment, "star", o)
+        gal = segment_nodes_for(segment, "galaxy", o)
+        if star == gal:
+            if star is not None:
+                cards[f"SEGNODE{o}"] = (star, f"Segment render nodes, order {o}")
+            continue
+        if star is not None:
+            cards[f"SEGSTR{o}"] = (star, f"Segment render nodes, stars, order {o}")
+        if gal is not None:
+            cards[f"SEGGAL{o}"] = (gal, f"Segment render nodes, galaxies, order {o}")
+    return cards
+
+
+def accumulate_card(accumulate):
+    """``ACCUM`` value: the mode, or ``star:window,galaxy:none`` if per kind."""
+    if not isinstance(accumulate, dict):
+        return accumulate
+    modes = set(accumulate.values())
+    if len(modes) == 1:
+        return modes.pop()
+    return ",".join(f"{k}:{m or 'none'}" for k, m in accumulate.items())
+
+
+def describe_render(segment, accumulate, orders):
+    """One line per kind: ``star: deposit+loop (0,1,2); galaxy: seg 12 ...``."""
+    parts = []
+    for kind in render_strategy.KINDS:
+        nodes = [segment_nodes_for(segment, kind, o) for o in orders]
+        seg = ("deposit" if all(m is None for m in nodes) else
+               "segment " + "/".join("-" if m is None else str(m)
+                                     for m in nodes))
+        acc = accumulate_for(accumulate, kind) or "loop"
+        parts.append(f"{kind}: {seg}, {acc}")
+    return "; ".join(parts) + f" (orders {'/'.join(map(str, orders))})"
+
+
+def render_options_from_config(cfg):
+    """``segment_render``, ``segment_psf_at`` and ``accumulate`` from a config.
+
+    The values are those of the CLI flags: ``segment_render`` is a node
+    count, ``{order: n_nodes}``, ``"auto"``, ``"none"`` or the flag's string
+    form (``"0:6,1:12"``); ``accumulate`` is ``window``, ``tiled``, ``auto``
+    or ``none``. Both also take a mapping per source kind,
+    ``{star: none, galaxy: auto}``. ``segment_psf_at`` is ``source`` or
+    ``landing``. Absent keys keep the production defaults.
+    """
+    def one_seg(v):
+        if isinstance(v, str):
+            return parse_segment_render(v)
+        if isinstance(v, bool):
+            raise ValueError(f"segment_render must be a node count, a "
+                             f"per-order mapping, 'auto' or 'none', got {v!r}")
+        return v
+
+    seg = cfg.get("segment_render")
+    if isinstance(seg, dict) and seg and all(
+            str(k).lower() in _KIND_NAMES for k in seg):
+        seg = {_KIND_NAMES[str(k).lower()]: one_seg(v) for k, v in seg.items()}
+    else:
+        seg = one_seg(seg)
+    acc = cfg.get("accumulate")
+    if isinstance(acc, dict):
+        acc = {_KIND_NAMES.get(str(k).lower(), str(k)):
+               _parse_accumulate_one(None if v is None else str(v))
+               for k, v in acc.items()}
+        bad = sorted(set(acc) - set(render_strategy.KINDS))
+        if bad:
+            raise ValueError(f"accumulate has unknown source kinds {bad}")
+    elif isinstance(acc, str):
+        acc = parse_accumulate(acc)
+    elif acc is not None:
+        raise ValueError(f"accumulate must be a mode or a per-kind mapping, "
+                         f"got {acc!r}")
+    psf_at = cfg.get("segment_psf_at") or "source"
+    if psf_at not in segrender.PSF_AT_MODES:
+        raise ValueError(f"segment_psf_at must be one of "
+                         f"{segrender.PSF_AT_MODES}, got {psf_at!r}")
+    return dict(segment_render=seg, segment_psf_at=psf_at, accumulate=acc)
 
 
 def resolve_hoist_star_psf(hoist_star_psf):
@@ -562,8 +869,27 @@ def check_psf_payloads(psf_payloads, expected=None, detector=""):
 def make_order_fori_fns(psf_payloads, optical_payloads, sensitivities,
                         wavelengths_jax, dlam_angstroms, orders, *,
                         deposit=DEFAULT_DEPOSIT, sed_rebin=1,
-                        hoist_star_psf=DEFAULT_HOIST_STAR_PSF):
+                        hoist_star_psf=DEFAULT_HOIST_STAR_PSF,
+                        psf_geometry=None, detector="",
+                        segment=None, galaxy_npix_os=None,
+                        accumulate=None):
     """Build the batched star and galaxy fori functions for every order.
+
+    ``accumulate`` (opt-in, ``roman_disperser.accumulate``): ``"window"``
+    returns batch functions with the same interface that render per-source
+    windows and add them in a fixed order; ``"tiled"`` returns
+    ``accumulate.TiledDisperser`` objects instead (one per kind and order;
+    driven by :func:`disperse_order_sources`). Both combine with
+    ``segment`` (segment renderer) or the deposit; ``galaxy_npix_os`` is
+    required. A mode, or ``{kind: mode}`` (:func:`resolve_accumulate`).
+
+    ``segment`` (from :func:`resolve_segment_render`; nodes per kind and
+    order, or the older per-order form for both kinds) switches the
+    (kind, order) pairs it lists to the trace-aligned segment render
+    (``roman_disperser.segment_render``; ``deposit`` and ``hoist_star_psf``
+    then do not apply to those orders); ``galaxy_npix_os`` is required with
+    it. The segment plans are built per (SCA, order) from the trace
+    geometry, so SCAs whose plans differ compile separately.
 
     Shared by ``process_pointing`` and ``run_warmup`` so both compile the
     same programs. ``deposit``, ``sed_rebin`` and ``hoist_star_psf`` are
@@ -574,26 +900,114 @@ def make_order_fori_fns(psf_payloads, optical_payloads, sensitivities,
     -------
     star_fori_fns, galaxy_fori_fns : dict order -> callable
     """
-    star_fori_fns = {}
-    galaxy_fori_fns = {}
+    fns = {"star": {}, "galaxy": {}}
+    wl_np = np.asarray(wavelengths_jax)
     for order in orders:
         rebin = sed_rebin[order] if isinstance(sed_rebin, dict) else sed_rebin
-        sd_fn = star_disperser.make_star_disperser(
-            psf_payloads[order], optical_payloads[order],
-            deposit=deposit, hoist_psf=hoist_star_psf,
-        )
-        star_fori_fns[order] = make_batched_star_fori(
-            sd_fn, sensitivities[order],
-            wavelengths_jax, dlam_angstroms, sed_rebin=rebin,
-        )
-        gd_fn = galaxy_disperser.make_galaxy_disperser(
-            psf_payloads[order], optical_payloads[order], deposit=deposit,
-        )
-        galaxy_fori_fns[order] = make_batched_galaxy_fori(
-            gd_fn, sensitivities[order],
-            wavelengths_jax, dlam_angstroms, sed_rebin=rebin,
-        )
-    return star_fori_fns, galaxy_fori_fns
+        for kind in ("star", "galaxy"):
+            n_nodes = segment_nodes_for(segment, kind, order)
+            mode = accumulate_for(accumulate, kind)
+            if mode is not None:
+                (fns[kind][order],) = _accumulate_fns(
+                    mode, psf_payloads[order], optical_payloads[order],
+                    sensitivities[order], wavelengths_jax, dlam_angstroms,
+                    rebin, deposit=deposit, hoist_star_psf=hoist_star_psf,
+                    n_nodes=n_nodes,
+                    psf_at=None if segment is None else segment["psf_at"],
+                    galaxy_npix_os=galaxy_npix_os, kinds=(kind,))
+            elif n_nodes is not None:
+                plan = segrender.make_segment_plan(
+                    psf_payloads[order], optical_payloads[order], n_nodes,
+                    kind, galaxy_npix=galaxy_npix_os,
+                    psf_at=segment["psf_at"],
+                    wl_range=(float(wl_np.min()), float(wl_np.max())))
+                make = (segrender.make_batched_star_segment if kind == "star"
+                        else segrender.make_batched_galaxy_segment)
+                fns[kind][order] = make(
+                    psf_payloads[order], optical_payloads[order],
+                    sensitivities[order], wavelengths_jax, dlam_angstroms,
+                    plan, sed_rebin=rebin)
+            elif kind == "star":
+                sd_fn = star_disperser.make_star_disperser(
+                    psf_payloads[order], optical_payloads[order],
+                    deposit=deposit, hoist_psf=hoist_star_psf,
+                )
+                fns[kind][order] = make_batched_star_fori(
+                    sd_fn, sensitivities[order],
+                    wavelengths_jax, dlam_angstroms, sed_rebin=rebin,
+                )
+            else:
+                gd_fn = galaxy_disperser.make_galaxy_disperser(
+                    psf_payloads[order], optical_payloads[order],
+                    deposit=deposit,
+                )
+                fns[kind][order] = make_batched_galaxy_fori(
+                    gd_fn, sensitivities[order],
+                    wavelengths_jax, dlam_angstroms, sed_rebin=rebin,
+                )
+    return fns["star"], fns["galaxy"]
+
+
+def _accumulate_fns(mode, psf_payload, optical_payload, sens, wavelengths_jax,
+                    dlam_angstroms, rebin, *, deposit, hoist_star_psf,
+                    n_nodes, psf_at, galaxy_npix_os,
+                    kinds=("star", "galaxy")):
+    """Dispersers of one order for ``--accumulate``, one per kind in
+    ``kinds`` (default: star, galaxy)."""
+    if mode not in accum.ACCUMULATE_MODES:
+        raise ValueError(f"accumulate must be one of {accum.ACCUMULATE_MODES}"
+                         f", got {mode!r}")
+    wl_dep = np.asarray(rebin_counts(wavelengths_jax, wavelengths_jax,
+                                     rebin)[1])
+    # vmap the sources of a group on accelerators; on CPU lax.map is
+    # faster (XLA:CPU gains nothing from the vectorised program).
+    vectorize = jax.default_backend() != "cpu"
+    fns = []
+    for kind in kinds:
+        plan = accum.make_window_plan(
+            psf_payload, optical_payload, kind, wl_dep,
+            renderer="deposit" if n_nodes is None else "segment",
+            deposit=deposit, n_nodes=n_nodes, galaxy_npix=galaxy_npix_os,
+            psf_at=psf_at or "source", vectorize=vectorize)
+        if mode == "tiled":
+            fns.append(accum.TiledDisperser(
+                psf_payload, optical_payload, sens, wavelengths_jax,
+                dlam_angstroms, plan, sed_rebin=rebin,
+                hoist_psf=hoist_star_psf))
+        elif kind == "star":
+            fns.append(accum.make_batched_star_window(
+                psf_payload, optical_payload, sens, wavelengths_jax,
+                dlam_angstroms, plan, sed_rebin=rebin,
+                hoist_psf=hoist_star_psf))
+        else:
+            fns.append(accum.make_batched_galaxy_window(
+                psf_payload, optical_payload, sens, wavelengths_jax,
+                dlam_angstroms, plan, sed_rebin=rebin))
+    return tuple(fns)
+
+
+def disperse_order_sources(fn, kind, spectra, xsca, ysca, output, batch_size,
+                           sersic_params=None, npix=None, accumulate=None):
+    """Add one order's stars or galaxies to ``output`` with ``fn`` from
+    :func:`make_order_fori_fns`. With ``accumulate`` set the sources are
+    first sorted by :func:`roman_disperser.accumulate.canonical_order`, so
+    the frame does not depend on the catalogue order."""
+    if isinstance(fn, accum.TiledDisperser):
+        if kind == "star":
+            return fn.stars(spectra, xsca, ysca, output)
+        return fn.galaxies(spectra, xsca, ysca, sersic_params, npix, output)
+    if accumulate is not None:
+        c = accum.canonical_order(xsca, ysca, spectra,
+                                  sersic_params if kind == "galaxy" else ())
+        spectra, xsca, ysca = spectra[c], xsca[c], ysca[c]
+        if sersic_params is not None:
+            sersic_params = tuple(np.asarray(p)[c] for p in sersic_params)
+    if kind == "star":
+        return disperse_batched_stars(fn, spectra, xsca, ysca, output,
+                                      batch_size)
+    return disperse_batched_sersic_galaxies(fn, spectra, xsca, ysca,
+                                            sersic_params, npix, output,
+                                            batch_size)
 
 
 def sim_array_key(sim):
@@ -791,6 +1205,9 @@ def setup_pipeline(
     rebin_dlam=None,
     hoist_star_psf=None,
     order_mag_limits=None,
+    segment_render=None,
+    segment_psf_at="source",
+    accumulate=None,
     verbose=True,
 ):
     """One-time setup: load model, catalog, optical payloads, sensitivities.
@@ -855,6 +1272,24 @@ def setup_pipeline(
         per SCA after the on-detector selection; recorded as ``ORDMAG<o>``
         header cards, ``order_mag_limits`` in the meta YAML and the skipped
         counts in ``source_counts``. Meant for the faint grism orders 0 and 2.
+    segment_render : int or dict, optional
+        Opt-in trace-aligned segment render (``roman_disperser.segment_render``):
+        number of wavelength nodes for every order, or ``{order: n_nodes}``
+        (orders left out or None keep the deposit), ``"auto"`` (the
+        ``roman_disperser.render_strategy`` table per backend, source kind
+        and order), or ``{"star": ..., "galaxy": ...}`` with any of these per
+        source kind. None (default) = the production deposit everywhere.
+        Recorded as ``SEGNODE<o>`` (``SEGSTR<o>`` / ``SEGGAL<o>`` when the
+        kinds differ) / ``SEGPSFAT`` header cards and ``segment_render`` in
+        the meta YAML.
+    accumulate : {None, "window", "tiled", "auto"} or dict
+        Opt-in per-source windows with a deterministic frame sum
+        (``roman_disperser.accumulate``), or ``{kind: mode}``; None
+        (default) = the production loop. Header card ``ACCUM``, meta
+        ``accumulate``.
+    segment_psf_at : {"source", "landing"}
+        PSF lookup position of the segment render (default "source", as
+        the deposit; "landing" = each node's trace position).
     verbose : bool
         Print progress information.
 
@@ -921,6 +1356,30 @@ def setup_pipeline(
         + ", ".join(f"order {o}: {f * dlam_angstroms:.1f} A"
                     for o, f in sed_rebin.items())
         + f", star PSF hoist: {bool(hoist_star_psf)}")
+    def _has_auto(v):
+        return v == "auto" or (isinstance(v, dict) and "auto" in v.values())
+    auto_selection = None
+    if _has_auto(segment_render) or _has_auto(accumulate):
+        auto_selection = f"{jax.default_backend()} x{jax.device_count()}"
+    segment = resolve_segment_render(segment_render, element.orders,
+                                     segment_psf_at)
+    accumulate = resolve_accumulate(accumulate, element.orders)
+    if auto_selection or segment is not None or accumulate is not None:
+        log(("Auto selection for " + auto_selection + ": "
+             if auto_selection else "Render: ")
+            + describe_render(segment, accumulate, element.orders)
+            + (f", segment PSF at {segment['psf_at']}" if segment else ""))
+    if accumulate is not None:
+        log("Accumulation: per-source windows for "
+            + ", ".join(f"{k} ({m})" for k, m in accumulate.items() if m)
+            + " (deterministic frame sum)")
+        if (jax.default_backend() != "cpu" and GPU_DETERMINISTIC_FLAG
+                not in os.environ.get("XLA_FLAGS", "")):
+            log(f"  Note: on GPU the frame sum is fixed, but the galaxy shape "
+                f"warp is still a duplicate-index scatter (atomics; ~2e-10 "
+                f"of peak run to run). For bit-identical frames set "
+                f"XLA_FLAGS={GPU_DETERMINISTIC_FLAG} (no cost in window "
+                f"mode on an L40S).")
     order_mag_limits = order_mag_limits_by_order(order_mag_limits,
                                                  element.orders)
     if order_mag_limits:
@@ -1011,6 +1470,9 @@ def setup_pipeline(
         "sed_rebin": sed_rebin,
         "hoist_star_psf": bool(hoist_star_psf),
         "order_mag_limits": order_mag_limits,
+        "segment_render": segment,
+        "accumulate": accumulate,
+        "auto_selection": auto_selection,
         "oversample": oversample,
         "psf_geometry": psf_geometry,
         "n_catalog_rows": n_catalog_rows,
@@ -1225,6 +1687,17 @@ def process_pointing(
            for o, f in sed_rebin.items()},
         **{f"ORDMAG{o}": (m, f"F158 AB mag limit, order {o}")
            for o, m in pipeline.get("order_mag_limits", {}).items()},
+        **segment_header_cards(pipeline.get("segment_render"),
+                               element.orders),
+        **({"SEGPSFAT": (pipeline["segment_render"]["psf_at"],
+                         "Segment render PSF lookup position")}
+           if pipeline.get("segment_render") else {}),
+        **({"ACCUM": (accumulate_card(pipeline["accumulate"]),
+                      "Per-source windows, deterministic sum mode")}
+           if pipeline.get("accumulate") else {}),
+        **({"AUTOSEL": (pipeline["auto_selection"],
+                        "Backend behind the auto choices")}
+           if pipeline.get("auto_selection") else {}),
         **{f"SRCCUT{i + 1}": (describe_source_cut(r)[:68], "source_cuts rule")
            for i, r in enumerate(pipeline["source_cuts"])},
         **(extra_headers or {}),
@@ -1462,6 +1935,11 @@ def process_pointing(
             wavelengths_jax, dlam_angstroms, element.orders,
             deposit=deposit, sed_rebin=sed_rebin,
             hoist_star_psf=hoist_star_psf,
+            psf_geometry=pipeline.get("psf_geometry"),
+            detector=detector_name,
+            segment=pipeline.get("segment_render"),
+            galaxy_npix_os=pipeline["galaxy_npix_os"],
+            accumulate=pipeline.get("accumulate"),
         )
 
         # JIT warmup (hits disk cache after first run)
@@ -1483,14 +1961,17 @@ def process_pointing(
             dtype=jnp.float32,
         )
         for order in element.orders:
+            # Tiled programs compile on first use.
             # run_*_batch donate `output`: rebind the accumulator.
-            warmup_output = star_fori_fns[order](
-                1, warmup_spec, warmup_x, warmup_y, warmup_output,
-            ).block_until_ready()
-            warmup_output = galaxy_fori_fns[order](
-                1, warmup_gspec, warmup_gx, warmup_gy,
-                warmup_imgs, warmup_output,
-            ).block_until_ready()
+            if not isinstance(star_fori_fns[order], accum.TiledDisperser):
+                warmup_output = star_fori_fns[order](
+                    1, warmup_spec, warmup_x, warmup_y, warmup_output,
+                ).block_until_ready()
+            if not isinstance(galaxy_fori_fns[order], accum.TiledDisperser):
+                warmup_output = galaxy_fori_fns[order](
+                    1, warmup_gspec, warmup_gx, warmup_gy,
+                    warmup_imgs, warmup_output,
+                ).block_until_ready()
         del warmup_output, warmup_spec, warmup_x, warmup_y
         del warmup_gspec, warmup_gx, warmup_gy, warmup_imgs
         log(f"    JIT compile: {time.time() - t_jit:.1f}s")
@@ -1639,10 +2120,12 @@ def process_pointing(
                     spec_star = star_spectra_all[star_rank]
 
                     t_order = time.time()
-                    output = disperse_batched_stars(
-                        star_fori_fns[order],
+                    output = disperse_order_sources(
+                        star_fori_fns[order], "star",
                         spec_star, x_star, y_star,
                         output, star_batch_size,
+                        accumulate=accumulate_for(pipeline.get("accumulate"),
+                                                  "star"),
                     )
                     elapsed = time.time() - t_order
                     ms_per = elapsed / n_star_order * 1e3
@@ -1667,10 +2150,12 @@ def process_pointing(
                     sersic_gal = tuple(p[gal_rank_in_sel] for p in galaxy_sersic)
 
                     t_order = time.time()
-                    output = disperse_batched_sersic_galaxies(
-                        galaxy_fori_fns[order],
-                        spec_gal, x_gal, y_gal, sersic_gal, galaxy_npix_os,
-                        output, galaxy_batch_size,
+                    output = disperse_order_sources(
+                        galaxy_fori_fns[order], "galaxy",
+                        spec_gal, x_gal, y_gal, output, galaxy_batch_size,
+                        sersic_params=sersic_gal, npix=galaxy_npix_os,
+                        accumulate=accumulate_for(pipeline.get("accumulate"),
+                                                  "galaxy"),
                     )
                     elapsed = time.time() - t_order
                     ms_per = elapsed / n_gal_order * 1e3
@@ -1817,6 +2302,9 @@ def process_pointing(
         },
         "hoist_star_psf": hoist_star_psf,
         "order_mag_limits": dict(pipeline.get("order_mag_limits") or {}),
+        "segment_render": pipeline.get("segment_render"),
+        "accumulate": pipeline.get("accumulate"),
+        "auto_selection": pipeline.get("auto_selection"),
         "oversample": pipeline["oversample"],
         "catalog_rows": pipeline["n_catalog_rows"],
         "source_cuts": pipeline["source_cuts"],
@@ -1870,6 +2358,9 @@ def build_dispersed_image(
     rebin_dlam=None,
     hoist_star_psf=None,
     order_mag_limits=None,
+    segment_render=None,
+    segment_psf_at="source",
+    accumulate=None,
     verbose=True,
     force=False,
 ):
@@ -1907,6 +2398,10 @@ def build_dispersed_image(
         Deposit options, see ``setup_pipeline``.
     order_mag_limits : dict, optional
         Per-order F158 brightness cut, see ``setup_pipeline``.
+    segment_render, segment_psf_at : optional
+        Opt-in segment render, see ``setup_pipeline``.
+    accumulate : {None, "window", "tiled"}
+        Opt-in deterministic accumulation, see ``setup_pipeline``.
     verbose : bool
         Print progress information (default: True).
     force : bool
@@ -1946,6 +2441,9 @@ def build_dispersed_image(
         rebin_dlam=rebin_dlam,
         hoist_star_psf=hoist_star_psf,
         order_mag_limits=order_mag_limits,
+        segment_render=segment_render,
+        segment_psf_at=segment_psf_at,
+        accumulate=accumulate,
         verbose=verbose,
     )
 
@@ -2069,6 +2567,21 @@ galaxy_npix: 30
 # rebin_dlam: {"0": 40, "1": 4, "2": 2}
 # hoist_star_psf: true
 
+# -- Render modes (optional; opt-in, same values as the CLI flags) -------------
+# segment_render: trace-aligned segment render, node count for every order
+# (56 reproduces the deposit to ~1e-6 of peak), per order {"0": 6, "1": 12}
+# (orders left out keep the deposit), "auto" or none (default).
+# segment_psf_at: source (default) or landing (PSF at each node's position).
+# accumulate: window | tiled | auto | none (default: the production loop).
+# "auto" picks the fastest measured choice per backend, source kind and
+# order (the table in roman_disperser/render_strategy.py; on GPU: segment
+# render for galaxies, the deposit for stars, the sequential loop for both).
+# Both keys also take a mapping per source kind, e.g.
+# segment_render: {galaxy: auto, star: none}, accumulate: {star: window}.
+# segment_render: 12
+# segment_psf_at: source
+# accumulate: none
+
 # -- Per-order brightness cut (optional) ---------------------------------------
 # Disperse a source in a listed order only if its F158 AB magnitude (catalog
 # column F158, maggies; stars and galaxies) is <= the limit. Orders left out
@@ -2115,6 +2628,32 @@ galaxy_npix: 30
 """
 
 
+# Keys a batch config may have (``--generate-config`` documents them).
+BATCH_CONFIG_KEYS = frozenset({
+    "output_dir", "seed", "element", "scas", "catalog_dir",
+    "sensitivity_dir", "optical_model", "optical_model_version",
+    "psf_cache_dir", "psf_grid", "psf_grid_bounds", "cone_radius",
+    "star_batch_size",
+    "galaxy_batch_size", "galaxy_npix", "source_cuts",
+    "output_prefix", "cache_dir", "deposit", "rebin_dlam",
+    "hoist_star_psf", "order_mag_limits",
+    "segment_render", "segment_psf_at", "accumulate",
+})
+
+
+def check_config_keys(cfg, config_path):
+    """Raise ValueError on a key not in :data:`BATCH_CONFIG_KEYS`.
+
+    ``batch_size`` (the deprecated name of ``star_batch_size``) is accepted.
+    """
+    unknown = sorted(set(cfg) - BATCH_CONFIG_KEYS - {"batch_size"})
+    if unknown:
+        raise ValueError(
+            f"Unknown config keys {unknown} in {config_path}; "
+            f"known keys: {sorted(BATCH_CONFIG_KEYS)}"
+        )
+
+
 def _pointing_dir_name(prefix, row):
     """Build the output directory name for an ECSV pointing row."""
     return (f"{prefix}"
@@ -2146,6 +2685,7 @@ def run_warmup(config_path, verbose=True, worker_index=None, num_workers=None):
     """
     with open(config_path) as f:
         cfg = yaml.safe_load(f)
+    check_config_keys(cfg, config_path)
 
     # Cache dir from config (CLI already wins via pre-parse)
     if _pre_args.cache_dir is None and "cache_dir" in cfg:
@@ -2160,6 +2700,11 @@ def run_warmup(config_path, verbose=True, worker_index=None, num_workers=None):
     def log(msg):
         if verbose:
             print(msg)
+
+    render = render_options_from_config(cfg)
+    if render["segment_render"] is not None or render["accumulate"] is not None:
+        log("Note: warm-up compiles the production loop only; the segment "
+            "render and accumulate modes compile on the first pointing.")
 
     # Parse SCA list and apply worker partitioning
     scas = cfg.get("scas", "all")
@@ -2372,21 +2917,7 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
         )
         cfg.pop("batch_size")
 
-    known_keys = {
-        "output_dir", "seed", "element", "scas", "catalog_dir",
-        "sensitivity_dir", "optical_model", "optical_model_version",
-        "psf_cache_dir", "psf_grid", "psf_grid_bounds", "cone_radius",
-        "star_batch_size",
-        "galaxy_batch_size", "galaxy_npix", "source_cuts",
-        "output_prefix", "cache_dir", "deposit", "rebin_dlam",
-        "hoist_star_psf", "order_mag_limits",
-    }
-    unknown = sorted(set(cfg) - known_keys)
-    if unknown:
-        raise ValueError(
-            f"Unknown config keys {unknown} in {config_path}; "
-            f"known keys: {sorted(known_keys)}"
-        )
+    check_config_keys(cfg, config_path)
 
     # Load pointing table
     ptable = Table.read(pointings_path, format="ascii.ecsv")
@@ -2484,6 +3015,7 @@ def run_batch(config_path, pointings_path, verbose=True, force=False,
         rebin_dlam=cfg.get("rebin_dlam"),
         hoist_star_psf=cfg.get("hoist_star_psf"),
         order_mag_limits=cfg.get("order_mag_limits"),
+        **render_options_from_config(cfg),
         verbose=verbose,
     )
 
@@ -2663,6 +3195,34 @@ def main():
                              "0:24,2:24: in those orders only sources with "
                              "F158 <= limit are dispersed (quick mode; "
                              "default: none)")
+    parser.add_argument("--segment-render",
+                        type=_argparse_type(parse_segment_render),
+                        default=None,
+                        help="Opt-in trace-aligned segment render "
+                             "(prototype): wavelength nodes for every order "
+                             "(e.g. 12) or per order (e.g. 0:6,1:12,2:28; "
+                             "orders left out keep the deposit), auto (the "
+                             "fastest measured per backend, source kind and "
+                             "order: roman_disperser/render_strategy.py), or "
+                             "per source kind, e.g. 'galaxy=auto;star=none' "
+                             "(batch key segment_render; default: off)")
+    parser.add_argument("--segment-psf-at", choices=("source", "landing"),
+                        default="source",
+                        help="PSF lookup position of the segment render: "
+                             "the direct-image position (default) or each "
+                             "node's landing position on the trace (batch "
+                             "key segment_psf_at)")
+    parser.add_argument("--accumulate",
+                        type=_argparse_type(parse_accumulate),
+                        default=None,
+                        help="Opt-in (prototype): render each source into "
+                             "its own window and add the windows in a fixed "
+                             "order ('window': batches, vmapped; 'tiled': "
+                             "8x8 detector tiles), deterministic on GPU; "
+                             "'auto': the fastest (the sequential loop on "
+                             "CPU and GPU); per source kind, e.g. "
+                             "'star=window' (batch key accumulate; default: "
+                             "none = sequential scatter-add)")
     parser.add_argument("--seed", type=int, default=None,
                         help="RNG seed (required for quick mode)")
     parser.add_argument("--exptime", type=float, default=190.22,
@@ -2782,6 +3342,9 @@ def main():
         rebin_dlam=args.rebin_dlam,
         hoist_star_psf=args.hoist_star_psf,
         order_mag_limits=args.order_mag_limits,
+        segment_render=args.segment_render,
+        segment_psf_at=args.segment_psf_at,
+        accumulate=args.accumulate,
         verbose=not args.quiet,
         force=args.force,
     )
