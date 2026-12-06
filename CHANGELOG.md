@@ -31,6 +31,10 @@ golden-frame test passes these floor settings explicitly, so its references
 are unaffected by this change.
 
 ### Fixed
+- The Python examples in `docs/optical_model.md` run (a hard-coded data
+  path, lists passed to `fpa_to_mpa`, a mis-shaped `trace_beam` call and
+  `jax.vmap` over `make_sca_payload` made all four fail);
+  `tests/test_docs_examples.py` runs them.
 - `OpticalModel` (three latent bugs; the production driver passes the SCA
   explicitly and is unaffected): `get_beam_trace_wl` read trace keys that are
   never set (`KeyError`) and now inverts `trace_sca_x/y`; orders listed in
@@ -260,6 +264,36 @@ are unaffected by this change.
   speed; pass `window` or `tiled` for a GPU frame that is the same from run
   to run. All of these are off by default: default output is unchanged.
 
+- **Differentiable sky -> detector transform** (`optical_model_jax.
+  make_sky_reference`, `perturbed_tangent_offsets`, `perturbed_sky_to_fpa`,
+  `perturbed_sky_to_sca`; existing functions unchanged). A float64 host
+  reference at the nominal pointing plus a jittable float32 change for source
+  offsets (`d_xi`, `d_eta`) and pointing offsets (`d_ra`, `d_dec`, `d_pa`),
+  built from small quantities only, so `jax.grad` / `jax.jacfwd` with respect
+  to source position and pointing work; optional dispersed trace. Within
+  1.3e-3 px of a float64 evaluation for perturbations up to 10 arcsec and
+  0.1 deg; Jacobians match float64 finite differences to ~3e-7. New
+  `tests/test_sky_perturbation.py`.
+- **`deposit="cubic"`** (Catmull-Rom across four phases per axis; equals
+  `interp` at aligned positions, flux-conserving, C1 in source position) and
+  cubic spatial PSF interpolation (`interpolate_psf_spatial(method="cubic")`,
+  `prepare_galaxy_images(psf_spatial=...)`). Opt-in; defaults unchanged.
+- **Fitting entry point** `SceneOperator.model_fn(theta, dxy, sersic_params)`
+  with Sersic images made in the graph, the `deposit` and `psf_spatial`
+  options, and `sky_dxy` from `perturbed_sky_to_sca`. Sersic galaxies are
+  evaluated directly in the warped frame (`galaxy_disperser.
+  warped_sersic_images`, `SceneOperator(sersic_warp="analytic")`, the default
+  in `model_fn`): no bilinear resampling, smooth in shape parameters and
+  position. `render` / `model_fn` refuse `deposit="floor"` (not
+  differentiable in position). The production image path is unchanged.
+- New modules `photometry` (JAX AB magnitudes, normalisation, redshift),
+  `selection` (smooth versions of the trace-overlap, magnitude, on-chip and
+  footprint cuts, with width 0 the production mask; Monte Carlo log Z),
+  `likelihood` (Poisson / Gaussian, IPC, selected sample) and `transforms`
+  (unconstrained parameter maps with log-Jacobians); `sersic` gains a
+  `subsample` option (1 = unchanged). `docs/differentiable.md`,
+  `tests/test_differentiable.py`.
+
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
   keeps the number of wavelength chunks that `chunk_size` implies but
@@ -290,6 +324,12 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- Sersic `b_n` comes from a cubic spline through the same 2000-node table
+  (C2 in `n`, max error vs `gammaincinv` < 2e-6 relative for n in
+  [0.2, 9.9]; as fast as before) instead of linear interpolation, so its
+  gradient in `n` is continuous. Default images change by at most
+  2.5e-9 of the peak (CPU); `compute_bn(n, "linear")` keeps the previous
+  values.
 - `deposit="interp"` reads an **extended phase table** (phases 0..os per
   axis, phase os being phase 0 one native pixel higher): one contiguous
   block per sample, blended with 8 weights, instead of four phase gathers
