@@ -31,6 +31,19 @@ golden-frame test passes these floor settings explicitly, so its references
 are unaffected by this change.
 
 ### Fixed
+- `OpticalModel` (three latent bugs; the production driver passes the SCA
+  explicitly and is unaffected): `get_beam_trace_wl` read trace keys that are
+  never set (`KeyError`) and now inverts `trace_sca_x/y`; orders listed in
+  `orders_defined` without coefficients (`"m1": null` in v0.8) no longer get
+  0-d arrays that failed deep in `einsum`, so `make_sca_payload` rejects them
+  by name; `match_pos_to_sca` raised "matched to multiple SCAs" for any
+  vector input and now returns one SCA per position (0 in a chip gap),
+  raising only for a position inside two outlines. New
+  `tests/test_latent_bugs.py`.
+- Sersic images: `jax.grad` with respect to the profile parameters was NaN
+  when the image has a pixel at r = 0 (odd `npix`). That pixel now gets its
+  exact value with finite derivatives; other pixels, and all of the default
+  120-px images, are unchanged bit for bit.
 - **No more -1 counts in ISIM.** `jax.random.poisson` returns -1 for a
   negative or NaN rate (NumPy raises), and FFT round-off leaves small negative
   MODEL values along galaxy swaths. The draw now uses a rate of 0 there
