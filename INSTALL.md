@@ -115,11 +115,13 @@ and the reference-data system in detail.
 
 ## romanisim wrapping (spectro acceptance)
 
-A separate `romanisim` pixi environment wraps the
-[roman-grs-pit/romanisim](https://github.com/roman-grs-pit/romanisim) fork
-on the `extra_counts` branch (the `--extra-counts` patch is unmerged
-upstream as of 2026-05-07). Linux-only and isolated from the JAX/CUDA
-disperser env so dep trees don't collide.
+A separate `romanisim` pixi environment holds romanisim (stock v0.15.0 from
+PyPI; the `--extra-counts` patch is upstream since that release) for
+`scripts/wrap_with_romanisim.py`. Linux-only and isolated from the JAX/CUDA
+disperser env so dep trees don't collide. By default the wrapper injects the
+noiseless MODEL rate where romanisim renders its own sources
+(`scripts/romanisim_inject_rate.py`; `--counts-mode extra-counts` gives the
+earlier `--extra-counts` path). See `docs/e2e_pipeline.md`.
 
 The CRDS and STPSF caches are kept **outside** the repo so they can be
 shared with other projects. Set these in your shell (e.g. add to
@@ -145,10 +147,6 @@ pixi run -e romanisim hydrate-romanisim   # CRDS sync + STPSF status
 STPSF reference data (~1-2 GB) is a separate one-time manual download;
 the task prints the URL and target path if `$STPSF_PATH/WFI/` is
 missing.
-
-When the upstream PR merges, replace the `git`/`branch` pin in
-`[feature.romanisim.pypi-dependencies]` with a normal `romanisim` PyPI
-spec.
 
 ## GPU support
 
@@ -312,9 +310,10 @@ Most users hydrate. To rebuild instead:
   ```
   Files are named `..._os4_stpsf2.3.1.npz`. Caches default to no IPC in the PSF.
   With `--add-ipc` the PSF contains IPC and the file gets `_ipc` in its name.
-  romanisim >= 0.16.0 applies IPC in `make_l1`, so wrapped images would count it
-  twice. The pinned v0.15.0 applies none because of a bug (romanisim #383), so
-  with the default wrapped products contain no IPC until romanisim is upgraded.
+  romanisim applies IPC in `make_l1` from v0.16.0 on (romanisim #384, also in
+  builds that carry that patch), so wrapped images would then count it twice.
+  The pinned stock v0.15.0 applies none because of a bug (romanisim #383), so
+  with the default caches its wrapped products contain no IPC.
 
   Other node grids: `--psf-grid NXxNY` (X then Y) and
   `--psf-grid-bounds XMIN,XMAX,YMIN,YMAX` (FITS SCA coordinates, uniform in
