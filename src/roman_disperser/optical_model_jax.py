@@ -939,7 +939,7 @@ def perturbed_sky_to_sca(ref, payload, d_xi=0.0, d_eta=0.0, d_ra=0.0,
     change (the FPA -> SCA map is linear), ~2e-4 px from a float64
     evaluation; without, it is ``fpa_to_sca`` of the float32 FPA position
     (~1e-3 px, like production). If ``wavelengths`` (microns) is given, the
-    dispersed trace from :func:`trace_beam` and :func:`mpa_to_sca` is
+    dispersed trace from :func:`trace_sca` is
     returned too. Jittable and differentiable (``jax.grad`` /
     ``jax.jacfwd``) in all perturbations.
 
@@ -957,12 +957,11 @@ def perturbed_sky_to_sca(ref, payload, d_xi=0.0, d_eta=0.0, d_ra=0.0,
         return xsca, ysca
     wavelengths = jnp.asarray(wavelengths, jnp.float32)
 
-    def trace_one(xf, yf):   # as star_disperser._compute_dispersed_positions
-        xmpa, ympa = trace_beam(payload, xf[None], yf[None], wavelengths)
-        xt, yt = mpa_to_sca(payload, xmpa, ympa)
+    def trace_one(xs, ys):   # as star_disperser._compute_dispersed_positions
+        xt, yt = trace_sca(payload, xs[None], ys[None], wavelengths)
         return xt.reshape(-1), yt.reshape(-1)
 
-    xt, yt = jax.vmap(trace_one)(jnp.atleast_1d(xfpa), jnp.atleast_1d(yfpa))
+    xt, yt = jax.vmap(trace_one)(jnp.atleast_1d(xsca), jnp.atleast_1d(ysca))
     return xsca, ysca, xt, yt
 
 # -------- polynomial functions --------

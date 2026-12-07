@@ -115,7 +115,8 @@ def test_matches_float64_and_existing_chain(pointing, payload):
 
 def test_without_payload_reference_and_trace(payload):
     """``ref`` without the payload: fpa_to_sca of the float32 FPA position
-    (production accuracy); the trace option matches trace_beam."""
+    (production accuracy); the trace option is production's trace_sca at the
+    returned position, and agrees with the FPA/MPA chain to float32 level."""
     ra0, dec0, pa0 = POINTINGS[0]
     rng = np.random.default_rng(3)
     _, _, ra, dec = _field(rng, POINTINGS[0], n=300, det=payload["det"])
@@ -137,6 +138,10 @@ def test_without_payload_reference_and_trace(payload):
     assert xt.shape == (len(ra), 7)
     np.testing.assert_allclose(np.asarray(xt), np.asarray(xt2), atol=5e-3)
     np.testing.assert_allclose(np.asarray(yt), np.asarray(yt2), atol=5e-3)
+    xt3, yt3 = jax.vmap(lambda a, b: omj.trace_sca(payload, a[None], b[None],
+                                                   wl))(xp, yp)
+    np.testing.assert_array_equal(np.asarray(xt), np.asarray(xt3).reshape(xt.shape))
+    np.testing.assert_array_equal(np.asarray(yt), np.asarray(yt3).reshape(yt.shape))
 
 
 def test_rejects_float32_sky_coordinates():

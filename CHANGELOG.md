@@ -31,6 +31,14 @@ golden-frame test passes these floor settings explicitly, so its references
 are unaffected by this change.
 
 ### Fixed
+- The three trace evaluations added after the SCA-local trace still used the
+  older FPA/MPA chain: `optical_model_jax.perturbed_sky_to_sca` (the
+  fitting code's trace) and the trace-extent probes that size the window and
+  segment accumulators (`accumulate._probe_trace`,
+  `segment_render._hat_extents`). They now use `trace_sca` like the
+  production disperser, so a fitted trace is the rendered one exactly. The
+  extents move by at most 5e-4 px and no accumulator shape changes, so
+  rendered images are unchanged.
 - The Python examples in `docs/optical_model.md` run (a hard-coded data
   path, lists passed to `fpa_to_mpa`, a mis-shaped `trace_beam` call and
   `jax.vmap` over `make_sca_payload` made all four fail);
