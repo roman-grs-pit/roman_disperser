@@ -6,8 +6,8 @@ a GPU node run of the same code:
 
     python benchmarks/compare.py results/cpu.json results/a10g.json
 
-Rows: the production-throughput rows (star / galaxy per setting, e.g.
-``star/default``) and the gated galaxy pair (``gate/baseline`` =
+Rows: the production-throughput rows (star / galaxy at the ``default``
+and ``floor`` settings) and the gated galaxy pair (``gate/baseline`` =
 floor galaxy, ``gate/noscatter``). A baseline JSON
 (``baselines/{cpu,gpu}.json``) is not a result; compare result files.
 """

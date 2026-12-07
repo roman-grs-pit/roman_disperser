@@ -338,6 +338,14 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- `benchmarks/bench_deposit.py`: the `default` star and galaxy rows now time
+  the driver's production defaults (interp deposit, count rebinning
+  40 / 4 / 2 A in orders 0 / 1 / 2, star PSF hoist); before, they still timed
+  the floor deposit at 2 A that the driver used before those defaults. The
+  previous setting stays as the `floor` row (`--settings default,floor`, the
+  new default). `tests/test_deposit_defaults.py` checks that `default`
+  matches the driver. The Apple M6 baseline rows, measured at the old
+  setting, are now its `floor` rows; its `default` rows are not recorded yet.
 - `scripts/wrap_with_romanisim.py` injects the noiseless MODEL rate where
   romanisim renders its own sources (`scripts/romanisim_inject_rate.py`,
   `--counts-mode inject`, the new default), so the dispersed light gets

@@ -21,13 +21,15 @@ compile+warmup call). Alongside it, a **noscatter** reference — the identical
 computation with the deposit scatter replaced by a scalar reduction — gives
 the compute floor.
 
-Next to that gated pair it times both source types the way the driver
-renders them (`default`): stars through `pipeline.run_star_batch` (the
-production 184² 4× PSF, 47² native stamps), galaxies through
-`run_galaxy_batch`, reported as ms per source per order and printed as a
-table at the end. `--kinds gate,star,galaxy` selects what runs; `--settings`
-picks entries of `SETTINGS` in `bench_deposit.py`, where new deposit options
-can be added as their own rows. The script is identical on CPU
+Next to that gated pair it times both source types at the **production
+defaults** of the driver (`default`: interp deposit, count rebinning 40 / 4 /
+2 Å in orders 0 / 1 / 2, star PSF hoist) and at the historical setting for
+reference (`floor`: floor deposit at 2 Å, no hoist): stars through
+`pipeline.run_star_batch` (the production 184² 4× PSF, 47² native stamps),
+galaxies through `run_galaxy_batch`, reported as ms per source per order and
+printed as a table at the end. `--kinds gate,star,galaxy` and
+`--settings default,floor` select what runs; new deposit options can be added
+to `SETTINGS` in `bench_deposit.py` as their own rows. The script is identical on CPU
 and GPU, so a laptop result and a GPU-node result of the same commit compare
 directly with `compare.py`.
 
@@ -42,7 +44,7 @@ directly with `compare.py`.
    scatter regression inflates only the baseline.
 2. **Absolute gate** (when the baselines file has the device): baseline
    ms/gal ≤ 1.5× the recorded reference, and the same for every star /
-   galaxy row the baseline lists (`ms_per_src`).
+   galaxy `default` / `floor` row the baseline lists (`ms_per_src`).
    Catches uniform slowdowns that the ratio cannot see. GPU results are
    keyed by the `nvidia-smi` name in `baselines/gpu.json`, CPU results by the
    CPU model string in `baselines/cpu.json`; the file is picked by the
@@ -73,7 +75,7 @@ python benchmarks/check_perf.py results/mine.json
 bash benchmarks/run_golden.sh
 ```
 
-### CPU vs GPU comparison (stars and galaxies)
+### CPU vs GPU comparison (stars and galaxies, production defaults)
 
 The PSF caches must exist for the SCA used (`--sca`, default 1; the laptop
 baseline used SCA 5). Run the same command on both
