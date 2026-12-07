@@ -65,7 +65,11 @@ of `MODEL × EXPTIME`), a source manifest and provenance. Run it on an
 
 `wrap_with_romanisim.py --input-dir OUT --output-dir L2 --level 2` runs
 `romanisim-make-image` per SCA product, at the product's pointing, SCA, MA
-table and seed. It needs a romanisim with the IPC fix (#384) on `PYTHONPATH`.
+table and seed. It runs in the `romanisim` pixi environment (stock romanisim
+0.15.0). That version applies no IPC (romanisim #383). romanisim 0.16.x
+applies it but cannot wrap grism or prism images with `--usecrds` yet: CRDS
+has no `epsf` reference for `GRISM`/`PRISM`, so the reference lookup fails
+before any image is made (the `epsf` default came with romanisim #388).
 
 **Counts mode `inject` (default).** `romanisim_inject_rate.py` adds
 `MODEL × exptime` at the point where romanisim renders its own sources. The
@@ -74,7 +78,8 @@ dispersed light therefore gets exactly what a romanisim source gets:
 - Poisson noise;
 - QE thinning (relative QE from the CRDS flat; the grism and prism have no
   flat, so romanisim derives it from the gain map and pixel area);
-- sky, dark, IPC, cosmic rays, non-linearity, read noise, saturation;
+- sky, dark, IPC (romanisim >= 0.16.0), cosmic rays, non-linearity, read
+  noise, saturation;
 - the L2 ramp fit.
 
 `exptime` is romanisim's MA-table time. The romanisim PSF, which nothing
@@ -86,16 +91,18 @@ the same as `inject`, but the light skips romanisim's QE, and the Poisson
 noise is drawn twice for a source that is also in the sky term. Kept only for
 comparison.
 
-Cost: ~160–185 CPU-s and ~9 GB peak per SCA with the svh/newrd romanisim
-fork (threaded apportioning and ramp fit; stock romanisim 0.15.0 takes
-~260–290 s single-threaded, most of it in `l1.apportion_counts_to_resultants`).
-The cost is per pixel, so it does not depend on how many sources the catalog
-has. Run SCAs in parallel: `--num-threads` concurrent SCAs per worker,
-each threaded over `ROMANISIM_NTHREADS` cores, workers as a job array.
+Cost: stock romanisim 0.15.0 takes ~260–300 s and ~9 GB peak per SCA on one
+core, most of it in `l1.apportion_counts_to_resultants` (266 s for one SCA in
+`inject` mode, 300 s in `extra-counts` mode). The cost is per pixel, so it
+does not depend on how many sources the catalog has. Run SCAs in parallel:
+`--num-threads` concurrent SCAs per worker, workers as a job array.
 
-`slurm_e2e.sh` defaults to 16-CPU jobs running 4 SCAs at once with 4
-romanisim threads each (`WRAP_CPUS=16`, `WRAP_THREADS=4`, 12 GB requested per
-concurrent SCA). Wall time for 18 SCAs on one 16-CPU node (AMD 9655):
+`slurm_e2e.sh` defaults to 8-CPU jobs running 8 SCAs at once, one per core
+(`WRAP_CPUS=8`, `WRAP_THREADS=8`, 12 GB requested per concurrent SCA). A
+romanisim build that threads the apportioning and ramp fit over
+`ROMANISIM_NTHREADS` cores (which the script sets to
+`WRAP_CPUS / WRAP_THREADS`) runs fewer SCAs with more threads each. With such
+a build, wall time for 18 SCAs on one 16-CPU node (AMD 9655) was:
 
 | concurrent SCAs × threads | 1×16 | 2×8 | 4×4 | 8×2 | 16×1 |
 |---|---|---|---|---|---|
@@ -112,5 +119,3 @@ L2 `data` responds to every input (sky and injected sources alike) with the
 same factor: ≈ 0.87 L2 unit per e⁻/s at the SCA centre (5 e⁻/s →
 4.36, sky 2.32 e⁻/s → 2.03; SCA 5, MA table 1036). This is romanisim's L2
 convention, not a disperser effect; convert with the L2 `meta.photometry`.
-See the notes repo `agent_work/tests_cluster/E2E_PIPELINE.md` for the
-measurements.
