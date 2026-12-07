@@ -294,6 +294,12 @@ are unaffected by this change.
   `subsample` option (1 = unchanged). `docs/differentiable.md`,
   `tests/test_differentiable.py`.
 
+- **End-to-end pipeline** (`docs/e2e_pipeline.md`): `scripts/make_catalog.py`
+  builds a catalog (`metadata.parquet` + `seds.zarr`, F158 AB normalisation)
+  from a source table and spectra, or a mock test field with `truth.ecsv`
+  (`--mock`); `scripts/slurm_e2e.sh` submits the dispersion (GPU) and a
+  romanisim job array (CPU) on a Slurm cluster. New `tests/test_e2e_scripts.py`.
+
 ### Performance
 - **Less zero-flux padding in the deposit scan.** `deposit_stack_native`
   keeps the number of wavelength chunks that `chunk_size` implies but
@@ -324,6 +330,15 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- `scripts/wrap_with_romanisim.py` injects the noiseless MODEL rate where
+  romanisim renders its own sources (`scripts/romanisim_inject_rate.py`,
+  `--counts-mode inject`, the new default), so the dispersed light gets
+  romanisim's Poisson noise, QE and MA-table exposure time, and L2 no longer
+  carries a flat-field imprint. **Wrapped L1/L2 products change.**
+  `--counts-mode extra-counts` keeps the previous `--extra-counts ISIM`
+  path. Works with the pinned romanisim 0.15.0; romanisim 0.16.x cannot wrap
+  grism or prism images with `--usecrds` yet (no `epsf` reference for them in
+  CRDS).
 - Sersic `b_n` comes from a cubic spline through the same 2000-node table
   (C2 in `n`, max error vs `gammaincinv` < 2e-6 relative for n in
   [0.2, 9.9]; as fast as before) instead of linear interpolation, so its

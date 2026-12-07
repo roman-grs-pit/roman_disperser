@@ -39,7 +39,9 @@ def fake_romanisim(monkeypatch):
     calls = []
 
     def run(cmd, **kwargs):
-        out = Path(cmd[1])
+        # inject: python romanisim_inject_rate.py ... -- <out> ...;
+        # extra-counts: romanisim-make-image <out> ...
+        out = Path(cmd[cmd.index("--") + 1] if "--" in cmd else cmd[1])
         calls.append({"cmd": cmd, "out_existed": out.exists()})
         out.write_bytes(b"new L2 product")
         return subprocess.CompletedProcess(cmd, 0)
@@ -83,9 +85,10 @@ def _setup(wrap, tmp_path, l2_age, **hdr):
     return fits_path, in_root, out_root, out
 
 
-def _wrap_one(wrap, tmp_path, fits_path, in_root, out_root, dry_run=False):
+def _wrap_one(wrap, tmp_path, fits_path, in_root, out_root, dry_run=False,
+              **kwargs):
     return wrap.wrap_one(fits_path, in_root, out_root, tmp_path / "logs",
-                         wrap.DEFAULT_DATE, None, None, 2, dry_run)
+                         wrap.DEFAULT_DATE, None, None, 2, dry_run, **kwargs)
 
 
 @pytest.mark.parametrize("l2_age", [0, -60], ids=["same-mtime", "newer"])
@@ -102,6 +105,16 @@ def test_missing_l2_is_wrapped(wrap, tmp_path, fake_romanisim):
     res = _wrap_one(wrap, tmp_path, fits_path, in_root, out_root)
     assert res.status == "ok"
     assert len(fake_romanisim) == 1
+    cmd = fake_romanisim[0]["cmd"]
+    assert cmd[1] == str(wrap.INJECT_SCRIPT)      # default counts mode: inject
+    assert cmd[cmd.index("--") + 1] == str(out)
+
+
+def test_extra_counts_mode_runs_make_image(wrap, tmp_path, fake_romanisim):
+    fits_path, in_root, out_root, out = _setup(wrap, tmp_path, None)
+    res = _wrap_one(wrap, tmp_path, fits_path, in_root, out_root,
+                    counts_mode="extra-counts")
+    assert res.status == "ok"
     assert fake_romanisim[0]["cmd"][:2] == ["romanisim-make-image", str(out)]
 
 
@@ -120,7 +133,8 @@ def test_dry_run_never_deletes_stale_l2(wrap, tmp_path, fake_romanisim):
     res = _wrap_one(wrap, tmp_path, fits_path, in_root, out_root,
                     dry_run=True)
     assert res.status == "skipped"
-    assert res.note.startswith("dry-run: romanisim-make-image")
+    assert res.note.startswith("dry-run: ")
+    assert str(wrap.INJECT_SCRIPT) in res.note
     assert fake_romanisim == []
     assert out.read_bytes() == OLD_L2
 
