@@ -38,12 +38,15 @@ Timing: wall time around the batched call with ``block_until_ready``, after a
 compile+warmup call; reported per-galaxy ms = wall / n_gal for each repeat.
 ``check_perf.py`` uses the min over repeats (least-noise estimator).
 
-Production throughput (stars and galaxies)
-------------------------------------------
-Next to the gated galaxy pair, the bench times both source types the way
-``scripts/build_dispersed_image.py`` renders them (``"default"``): stars
-through ``pipeline.run_star_batch`` (the production 184^2 4x PSF, i.e. 47^2
-native stamps), galaxies through ``run_galaxy_batch``. These rows carry
+Production-setting throughput (stars and galaxies)
+--------------------------------------------------
+Next to the gated galaxy pair, the bench times both source types at the
+production defaults of ``scripts/build_dispersed_image.py`` (``"default"``:
+interp deposit, count rebinning 40 / 4 / 2 A in orders 0 / 1 / 2, star PSF
+hoist) and at the historical setting for reference (``"floor"``: floor
+deposit, no rebinning, no hoist). Stars run through
+``pipeline.run_star_batch`` (the production 184^2 4x PSF, i.e. 47^2 native
+stamps), galaxies through ``run_galaxy_batch``. These rows carry
 ``ms_per_src`` (ms per source per order); ``check_perf.py`` gates them
 against a baseline file when one has the device, and ``compare.py`` puts a
 CPU and a GPU result side by side. The same command runs on either backend.
@@ -74,17 +77,23 @@ import roman_disperser.optical_model_jax as omj
 from roman_disperser.pipeline import (
     DETECTOR_SIZE,
     disperse_batched_galaxies,
+    disperse_batched_stars,
     load_sensitivities,
     make_batched_galaxy_fori,
     make_batched_star_fori,
     resolve_paths,
+    sed_rebin_factors,
 )
 
-# Settings of the production-throughput rows. "default" is how the driver
-# renders today (floor deposit at the catalog spacing); new deposit options
-# get their own entry here, so a result shows them side by side.
+# Deposit settings of the production-throughput rows. "default" must match
+# DEFAULT_DEPOSIT / DEFAULT_REBIN_DLAM / DEFAULT_HOIST_STAR_PSF in
+# scripts/build_dispersed_image.py (tests/test_deposit_defaults.py checks).
 SETTINGS = {
-    "default": {},
+    "default": {"deposit": "interp",
+                "rebin_dlam": {"0": 40.0, "1": 4.0, "2": 2.0},
+                "hoist_star_psf": True},
+    "floor": {"deposit": "floor", "rebin_dlam": None,
+              "hoist_star_psf": False},
 }
 
 
@@ -281,8 +290,9 @@ def main():
                     help="comma list: gate (floor galaxy vs noscatter, the "
                          "check_perf ratio gate), star and galaxy (the "
                          "production-throughput rows)")
-    ap.add_argument("--settings", default="default",
-                    help="settings of the star/galaxy rows (see SETTINGS)")
+    ap.add_argument("--settings", default="default,floor",
+                    help="deposit settings of the star/galaxy rows "
+                         "(see SETTINGS)")
     ap.add_argument("--n-star", type=int, default=200)
     ap.add_argument("--star-batch", type=int, default=100)
     ap.add_argument("--tag", default="")
@@ -428,13 +438,18 @@ def main():
 
     for setting in args.settings.split(","):
         cfg = SETTINGS[setting]
+        rd = cfg["rebin_dlam"]
+        if isinstance(rd, dict):
+            rd = {o: v for o, v in rd.items() if o in orders}
+        rebin = sed_rebin_factors(args.dlam, rd, orders)
         for order in orders:
             if "star" in kinds:
                 sd = star_disperser.make_star_disperser(
                     psf_payloads[order], optical_payloads[order],
-                    chunk_size=args.chunk_size, **cfg)
+                    chunk_size=args.chunk_size, deposit=cfg["deposit"],
+                    hoist_psf=cfg["hoist_star_psf"])
                 run = make_batched_star_fori(sd, sens[order], wl_jax,
-                                             args.dlam)
+                                             args.dlam, sed_rebin=rebin[order])
                 ms, tc = time_batched(run, n_s, args.star_batch, star_batch,
                                       args.repeats)
                 del sd, run
@@ -447,9 +462,10 @@ def main():
             if "galaxy" in kinds:
                 gd = galaxy_disperser.make_galaxy_disperser(
                     psf_payloads[order], optical_payloads[order],
-                    chunk_size=args.chunk_size, **cfg)
+                    chunk_size=args.chunk_size, deposit=cfg["deposit"])
                 run = make_batched_galaxy_fori(gd, sens[order], wl_jax,
-                                               args.dlam)
+                                               args.dlam,
+                                               sed_rebin=rebin[order])
                 ms, tc = time_batched(run, n, args.batch, gal_batch,
                                       args.repeats)
                 del gd, run

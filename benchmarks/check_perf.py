@@ -19,7 +19,8 @@ Two gates, applied per grism order:
    --max-slowdown (default 1.5). Catches uniform slowdowns that leave the
    ratio unchanged (e.g. a regression in the shared interp/FFT path). The
    same limit applies to the production-throughput rows (``ms_per_src`` of
-   stars and galaxies per setting) when the baseline has them (``ms_per_src: {"star/default": {order: ms}, ...}``).
+   stars and galaxies at the ``default`` and ``floor`` settings) when the
+   baseline has them (``ms_per_src: {"star/default": {order: ms}, ...}``).
 
 Devices are keyed by the ``nvidia-smi`` GPU name for GPU results
 (``baselines/gpu.json``) and by the CPU model string for CPU results
