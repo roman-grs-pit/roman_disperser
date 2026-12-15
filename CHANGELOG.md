@@ -141,7 +141,8 @@ are unaffected by this change.
 
 ### Added
 - `optical_model_jax.l2_pointing(meta)`: the WFI_CEN pointing of an L2
-  exposure, for `get_fpa_pos(..., **l2_pointing(meta))`. Exposures that
+  exposure and its velocity-aberration scale, for
+  `get_fpa_pos(..., **l2_pointing(meta))`. Exposures that
   targeted WFI_CEN give their `target_ra`, `target_dec` and `pa_aperture`;
   others (e.g. `WFI03_FULL` in calibration programs) are computed from the
   attitude (`ra_v1`, `dec_v1`, `pa_v3`) and the velocity-aberration scale
@@ -152,6 +153,13 @@ are unaffected by this change.
   `get_fpa_pos`, `get_sca_pos_f64` and `make_sky_reference` (default
   `FOCAL_PA_DEG = -60`, unchanged behaviour); `focal_pa=0` takes an aperture
   PA, such as `l2_pointing`'s.
+- `va_scale_factor` keyword on `get_fpa_pos_from_offsets`, `get_fpa_pos`,
+  `get_sca_pos_f64`, `make_sky_reference` (and so the `perturbed_sky_to_*`
+  functions and `linear_operator.sky_dxy`) and
+  `RomanDetectorCoordinates.calculate_fpa_pos`: FPA positions are divided by
+  the velocity-aberration scale k, as in the GDPS model
+  (`calc_pointing.sky_to_field`). Default 1, bit-identical to before; k - 1
+  reaches ~1e-4 for fields near the ecliptic, ~2 px at the field edge.
 - **FITS header cards that say what the products contain**, so ISIM is not
   mistaken for a full-noise image once it travels without romanisim.
   Primary header: `BKGINCL = F` (no sky/zodi background) and `DETEFF = F`
@@ -362,8 +370,10 @@ are unaffected by this change.
 
 ### Changed
 - `RomanDetectorCoordinates.calculate_fpa_pos` is the gnomonic projection
-  (it was the flat-sky approximation) and takes `focal_pa` (default 0, an
-  aperture PA; the JAX functions default to `FOCAL_PA_DEG`).
+  (it was the flat-sky approximation) and takes keyword-only `focal_pa`
+  (default 0, an aperture PA; the JAX functions default to `FOCAL_PA_DEG`)
+  and `va_scale_factor`; with `focal_pa=0` it is the GDPS model's
+  `calculate_fpa_pos`.
 - The class-based model evaluates its polynomials with `polyval2d` and
   returns the undistorted trace positions too (`trace_sca_undist_x/_y`);
   `_eval_beam_coeff` evaluates the trace at any wavelengths.

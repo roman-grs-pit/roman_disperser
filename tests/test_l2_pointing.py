@@ -31,19 +31,27 @@ def _sep_deg(ra1, dec1, ra2, dec2):
 
 class TestWFICenTarget:
     expected = {"pointing_ra": 150.1, "pointing_dec": 2.2, "pointing_pa": 33.0,
-                "focal_pa": 0.0}
+                "focal_pa": 0.0, "va_scale_factor": 1.0}
 
     @pytest.mark.parametrize("wrap", ["flat", "nested", "meta", "datamodel"])
     def test_reads_the_target_keywords(self, wrap):
         meta = {"flat": WFI_CEN, "nested": {"pointing": WFI_CEN},
                 "meta": _Node(pointing=_Node(**WFI_CEN)),
                 "datamodel": _Node(meta=_Node(pointing=_Node(**WFI_CEN)))}[wrap]
-        assert omj.l2_pointing(meta) == self.expected
+        assert omj.l2_pointing(meta, va_scale_factor=1.0) == self.expected
 
     def test_needs_no_optional_package(self, monkeypatch):
         monkeypatch.setitem(sys.modules, "roman_gdps_optical_model", None)
         monkeypatch.setitem(sys.modules, "roman_gdps_optical_model.calc_pointing", None)
-        assert omj.l2_pointing(WFI_CEN) == self.expected
+        assert omj.l2_pointing(WFI_CEN, va_scale_factor=1.0) == self.expected
+
+    def test_velocity_aberration_scale(self):
+        va = {"pointing": WFI_CEN, "velocity_aberration": {"scale_factor": 1.0000123}}
+        assert omj.l2_pointing({**va, "calibration_software_version": "1.2.0"})["va_scale_factor"] == 1.0000123
+        assert omj.l2_pointing({**va, "calibration_software_version": "1.0.4"})["va_scale_factor"] == 1.0
+        assert omj.l2_pointing(va, va_scale_factor=1.00002)["va_scale_factor"] == 1.00002
+        with pytest.warns(UserWarning, match="va_scale_factor=1.0"):
+            assert omj.l2_pointing(WFI_CEN) == self.expected
 
 
 def test_focal_pa_zero_with_aperture_pa_is_the_shifted_default():
@@ -66,7 +74,7 @@ class TestAttitude:
         p = omj.l2_pointing(meta)
         c = gdps.wfi_cen_pointing(150.0, 2.0, 30.0, 1.0000123)
         assert p == {"pointing_ra": c["target_ra"], "pointing_dec": c["target_dec"],
-                     "pointing_pa": c["pa_aperture"], "focal_pa": 0.0}
+                     "pointing_pa": c["pa_aperture"], "focal_pa": 0.0, "va_scale_factor": 1.0000123}
         # WFI_CEN is about 0.55 deg from the boresight V1, not at the target
         assert abs(_sep_deg(p["pointing_ra"], p["pointing_dec"], 150.0, 2.0) - 0.547) < 0.01
         assert _sep_deg(p["pointing_ra"], p["pointing_dec"], 150.4, 2.5) > 0.01

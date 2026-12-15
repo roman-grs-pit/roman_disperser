@@ -72,6 +72,7 @@ legacy ``disperser`` module.
 
 import math
 import os
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -769,7 +770,8 @@ def sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec):
     return np.rad2deg(xi), np.rad2deg(eta)
 
 
-def get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=FOCAL_PA_DEG):
+def get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=FOCAL_PA_DEG,
+                             va_scale_factor=1.0):
     """Rotate tangent-plane offsets into FPA coordinates (JAX, jittable).
 
     This is the JAX half of the sky->FPA transform. Its inputs are already
@@ -781,10 +783,13 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=FOCAL_PA_DEG):
         dx, dy: tangent-plane offsets in degrees, from `sky_to_tangent_offsets`
         pointing_pa: position angle in degrees (scalar)
         focal_pa: FPA orientation relative to ``pointing_pa`` (degrees)
+        va_scale_factor: velocity-aberration scale ``k``; the FPA position is
+            divided by it (default 1: no aberration)
 
     Returns:
         xfpa, yfpa: FPA coordinates in degrees
     """
+    inv_k = 1.0 / jnp.asarray(va_scale_factor, jnp.float32)
     xy = jnp.stack([jnp.asarray(dx), jnp.asarray(dy)])  # [2, N]
     rot_matrix = get_pa_rotation(pa=pointing_pa, focal_pa=focal_pa)
     # precision='highest' is mandatory, not stylistic: without it XLA:GPU runs
@@ -797,15 +802,15 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=FOCAL_PA_DEG):
         # plain fusion (no autotuned GEMM; see "Position contractions").
         xfpa = -(rot_matrix[0, 0] * xy[0] + rot_matrix[0, 1] * xy[1])
         yfpa = -(rot_matrix[1, 0] * xy[0] + rot_matrix[1, 1] * xy[1])
-        return xfpa, yfpa
+        return xfpa * inv_k, yfpa * inv_k
     xy = jnp.matmul(rot_matrix, xy, precision='highest')
     xfpa = -xy[0, :]
     yfpa = -xy[1, :]
-    return xfpa, yfpa
+    return xfpa * inv_k, yfpa * inv_k
 
 
 def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa,
-                focal_pa=FOCAL_PA_DEG):
+                focal_pa=FOCAL_PA_DEG, va_scale_factor=1.0):
     """Convert sky coordinates to FPA position.
 
     Thin composition of `sky_to_tangent_offsets` (host, float64) and
@@ -825,12 +830,16 @@ def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa,
         focal_pa: FPA orientation relative to ``pointing_pa`` in degrees
             (default ``FOCAL_PA_DEG``, for a V3 PA; 0 for the aperture PA
             of :func:`l2_pointing`)
+        va_scale_factor: velocity-aberration scale ``k`` (default 1); the
+            FPA position is divided by it, as in GDPS
+            ``calc_pointing.sky_to_field``
 
     Returns:
         xfpa, yfpa: FPA coordinates in degrees
     """
     dx, dy = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
-    return get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=focal_pa)
+    return get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=focal_pa,
+                                    va_scale_factor=va_scale_factor)
 
 
 L2_POINTING_INSTALL = ("pip install "
@@ -849,12 +858,24 @@ def _l2_block(meta, name):
     return None
 
 
+def _l2_va_scale(meta):
+    """Velocity-aberration scale of an L2 exposure, or None if unknown: 1.0
+    for cal 1.0.x files (their pointing keywords are already de-aberrated),
+    else ``meta.velocity_aberration.scale_factor``."""
+    version = _l2_block(meta, "calibration_software_version")
+    if version is not None and str(version).startswith("1.0."):
+        return 1.0
+    va = _l2_block(meta, "velocity_aberration")
+    return None if va is None else float(va["scale_factor"])
+
+
 def l2_pointing(meta, va_scale_factor=None):
     """WFI_CEN pointing of an L2 exposure, as keyword arguments.
 
     The optical model's FPA is centred on WFI_CEN, so these go to
     :func:`get_fpa_pos` (and friends) with ``focal_pa=0`` -- no SIAF
-    constants or the approximate ``FOCAL_PA_DEG`` are needed::
+    constants or the approximate ``FOCAL_PA_DEG`` are needed -- and the
+    exposure's velocity-aberration scale::
 
         xfpa, yfpa = get_fpa_pos(ra, dec, **l2_pointing(model.meta))
 
@@ -870,32 +891,41 @@ def l2_pointing(meta, va_scale_factor=None):
     Args:
         meta: an L2 datamodel, its ``meta``, its ``meta.pointing``, or a
             mapping of the pointing keywords (nested under ``"pointing"``
-            or flat); the attitude path also reads
-            ``calibration_software_version`` and ``velocity_aberration``
-            from a datamodel, its ``meta`` or a nested mapping
-        va_scale_factor: velocity-aberration scale for the attitude path.
-            Default: 1.0 for cal 1.0.x files (their V1 keywords are already
-            de-aberrated), else ``meta.velocity_aberration.scale_factor``
+            or flat); ``calibration_software_version`` and
+            ``velocity_aberration`` are read from a datamodel, its ``meta``
+            or a mapping
+        va_scale_factor: velocity-aberration scale ``k``. Default: 1.0 for
+            cal 1.0.x files (their pointing keywords are already
+            de-aberrated), else ``meta.velocity_aberration.scale_factor``.
+            Without either, 1.0 with a warning for WFI_CEN targets; an
+            error for other targets, whose WFI_CEN position depends on it
 
     Returns:
-        dict with ``pointing_ra``, ``pointing_dec``, ``pointing_pa`` (deg)
-        and ``focal_pa`` (0.0)
+        dict with ``pointing_ra``, ``pointing_dec``, ``pointing_pa`` (deg),
+        ``focal_pa`` (0.0) and ``va_scale_factor``
 
     Raises:
         ImportError: the attitude path without ``roman_gdps_optical_model``.
-        ValueError: the attitude path without ``va_scale_factor``, a
-            calibration version or a ``velocity_aberration`` block.
+        ValueError: the attitude path without a velocity-aberration scale.
     """
     pointing = _l2_block(meta, "pointing")
     if pointing is None:
         pointing = meta
     aperture = str(pointing["target_aperture"])
+    if va_scale_factor is None:
+        va_scale_factor = _l2_va_scale(meta)
     if aperture == "WFI_CEN":
+        if va_scale_factor is None:
+            warnings.warn("no calibration_software_version or "
+                          "velocity_aberration in meta: va_scale_factor=1.0 "
+                          "(no velocity-aberration scale) assumed")
+            va_scale_factor = 1.0
         return {
             "pointing_ra": float(pointing["target_ra"]),
             "pointing_dec": float(pointing["target_dec"]),
             "pointing_pa": float(pointing["pa_aperture"]),
             "focal_pa": 0.0,
+            "va_scale_factor": float(va_scale_factor),
         }
     try:
         from roman_gdps_optical_model.calc_pointing import wfi_cen_pointing
@@ -905,17 +935,10 @@ def l2_pointing(meta, va_scale_factor=None):
             f"from the attitude with roman_gdps_optical_model "
             f"({L2_POINTING_INSTALL})") from err
     if va_scale_factor is None:
-        version = _l2_block(meta, "calibration_software_version")
-        va = _l2_block(meta, "velocity_aberration")
-        if version is not None and str(version).startswith("1.0."):
-            va_scale_factor = 1.0
-        elif va is not None:
-            va_scale_factor = float(va["scale_factor"])
-        else:
-            raise ValueError(
-                f"target_aperture is {aperture!r}: WFI_CEN's pointing from the "
-                f"attitude needs the velocity-aberration scale; pass "
-                f"va_scale_factor= (1.0 for cal 1.0.x files)")
+        raise ValueError(
+            f"target_aperture is {aperture!r}: WFI_CEN's pointing from the "
+            f"attitude needs the velocity-aberration scale; pass "
+            f"va_scale_factor= (1.0 for cal 1.0.x files)")
     c = wfi_cen_pointing(float(pointing["ra_v1"]), float(pointing["dec_v1"]),
                          float(pointing["pa_v3"]), float(va_scale_factor))
     return {
@@ -923,6 +946,7 @@ def l2_pointing(meta, va_scale_factor=None):
         "pointing_dec": c["target_dec"],
         "pointing_pa": c["pa_aperture"],
         "focal_pa": 0.0,
+        "va_scale_factor": float(va_scale_factor),
     }
 
 
@@ -932,7 +956,7 @@ def l2_pointing(meta, va_scale_factor=None):
 
 
 def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload,
-                    focal_pa=FOCAL_PA_DEG):
+                    focal_pa=FOCAL_PA_DEG, va_scale_factor=1.0):
     """Undispersed SCA position of sky sources, float64 on the host.
 
     The production driver used to compute this as ``fpa_to_sca`` of the
@@ -940,7 +964,8 @@ def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload,
     degrees (~0.3 deg) to ~1e-3 px. Here the tangent-plane offsets, the PA
     rotation and the FPA -> SCA map are all float64 NumPy (with the payload's
     float64 ``host`` constants when present); cast the result to float32 only
-    at the end (<= 1.2e-4 px).
+    at the end (<= 1.2e-4 px). ``focal_pa`` and ``va_scale_factor`` as in
+    :func:`get_fpa_pos`.
 
     Returns:
         xsca, ysca: float64 NumPy arrays (1-indexed FITS pixels; in-flight
@@ -949,8 +974,9 @@ def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload,
     xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
     theta = np.deg2rad(np.float64(pointing_pa) + 180.0 + focal_pa)
     c, s = np.cos(theta), np.sin(theta)
-    xfpa = -(c * xi - s * eta)
-    yfpa = -(s * xi + c * eta)
+    inv_k = 1.0 / np.float64(va_scale_factor)
+    xfpa = -(c * xi - s * eta) * inv_k
+    yfpa = -(s * xi + c * eta) * inv_k
     if "host" not in payload:
         return _fpa_to_sca_f64(payload["det"], xfpa, yfpa)
     xs, ys = _fpa_to_sca_f64(payload["host"], xfpa, yfpa)
@@ -982,7 +1008,7 @@ def _fpa_to_sca_f64(det, xfpa, yfpa):
 
 
 def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
-                       payload=None, focal_pa=FOCAL_PA_DEG):
+                       payload=None, focal_pa=FOCAL_PA_DEG, va_scale_factor=1.0):
     """Host float64 reference for the ``perturbed_sky_to_*`` functions.
 
     Runs the float64 tangent-plane differencing of
@@ -1000,26 +1026,30 @@ def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
             SCA position (needed by :func:`perturbed_sky_to_sca` for its
             full accuracy)
         focal_pa: FPA orientation relative to ``pointing_pa`` (degrees)
+        va_scale_factor: velocity-aberration scale ``k`` (see
+            :func:`get_fpa_pos`); kept as ``fpa_scale`` = 1/k, which the
+            perturbed FPA changes are multiplied by
 
     Returns:
         dict of float32 JAX arrays: ``xi0``, ``eta0``, ``xfpa0``, ``yfpa0``
         [N] (degrees), optionally ``xsca0``, ``ysca0`` [N] (pixels; with a
         distortion, the in-flight positions, plus the undistorted
         ``xscau0``, ``yscau0``), and the scalars ``sin_dec0``,
-        ``cos_dec0``, ``cos_pa0``, ``sin_pa0``
+        ``cos_dec0``, ``cos_pa0``, ``sin_pa0``, ``fpa_scale``
     """
     xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
     dec0 = np.deg2rad(np.float64(pointing_dec))
     theta0 = np.deg2rad(np.float64(pointing_pa) + 180.0 + focal_pa)
     c, s = np.cos(theta0), np.sin(theta0)
-    xfpa = -(c * xi - s * eta)
-    yfpa = -(s * xi + c * eta)
+    inv_k = 1.0 / np.float64(va_scale_factor)
+    xfpa = -(c * xi - s * eta) * inv_k
+    yfpa = -(s * xi + c * eta) * inv_k
     f32 = lambda v: jnp.asarray(v, jnp.float32)
     ref = {
         "xi0": f32(xi), "eta0": f32(eta),
         "xfpa0": f32(xfpa), "yfpa0": f32(yfpa),
         "sin_dec0": f32(np.sin(dec0)), "cos_dec0": f32(np.cos(dec0)),
-        "cos_pa0": f32(c), "sin_pa0": f32(s),
+        "cos_pa0": f32(c), "sin_pa0": f32(s), "fpa_scale": f32(inv_k),
     }
     if payload is not None:
         xs, ys = _fpa_to_sca_f64(payload["det"], xfpa, yfpa)
@@ -1119,6 +1149,8 @@ def _fpa_change(ref, d_xi, d_eta, d_ra, d_dec, d_pa):
     # offsets); elementwise, so there is no matmul to annotate.
     dx = -(c * dxi - s * deta) - (dc * xi0 - ds * eta0)
     dy = -(s * dxi + c * deta) - (ds * xi0 + dc * eta0)
+    if "fpa_scale" in ref:                           # 1/k (velocity aberration)
+        dx, dy = dx * ref["fpa_scale"], dy * ref["fpa_scale"]
     return dx, dy
 
 
