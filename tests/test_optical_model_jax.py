@@ -492,21 +492,11 @@ class TestGetFPAPos:
     without complaint.
     """
 
-    def test_offset_from_legacy_flatsky_twin_is_the_known_approximation(
-        self, optical_model
-    ):
-        """Characterise the offset from the vendored flat-sky NumPy twin.
-
-        `optical_model.coords.calculate_fpa_pos` still carries the flat-sky
-        approximation, so since the gnomonic projection landed the two
-        implementations *genuinely differ* -- by the flat-sky error, which over
-        a +/-0.05 deg field at Dec -30 is dominated by the second-order North
-        term dra^2 sin(2 dec0)/4 from the derivation notebook: measured
-        0.013-0.18 px on this exact field. The upper bound is a loose ceiling
-        (a convention or rotation bug shows up at the full offset scale,
-        thousands of px); the lower bound proves the two implementations have
-        not silently converged (which would mean the gnomonic projection was
-        lost).
+    def test_matches_class_gnomonic_projection(self, optical_model):
+        """The class's `calculate_fpa_pos` is gnomonic too (it replaced the
+        flat-sky twin), so the two agree to float32 round-off once given the
+        same focal-plane angle. The class defaults to ``focal_pa=0`` (an
+        aperture PA), the JAX functions to ``FOCAL_PA_DEG``.
         """
         np.random.seed(456)
         pointing_ra, pointing_dec, pointing_pa = 200.0, -30.0, 120.0
@@ -517,22 +507,16 @@ class TestGetFPAPos:
             ra, dec, pointing_ra, pointing_dec, pointing_pa
         )
         xfpa_class, yfpa_class = optical_model.coords.calculate_fpa_pos(
-            ra, dec, pointing_ra, pointing_dec, pointing_pa
+            ra, dec, pointing_ra, pointing_dec, pointing_pa,
+            focal_pa=omj.FOCAL_PA_DEG,
         )
 
         d_px = deg_to_px(
             np.hypot(np.asarray(xfpa_jax) - xfpa_class,
                      np.asarray(yfpa_jax) - yfpa_class)
         )
-
-        assert d_px.max() < 1.0, (
-            f"differs from the flat-sky twin by {d_px.max():.2f} px over a "
-            "0.05 deg field -- far more than the flat-sky approximation, so "
-            "this is a convention error, not the projection difference"
-        )
-        assert d_px.max() > 1e-3, (
-            "agrees with the flat-sky twin to float32 round-off -- the "
-            "gnomonic projection has been lost"
+        assert d_px.max() < 1e-2, (
+            f"differs from the class projection by {d_px.max():.4f} px"
         )
 
     @pytest.mark.parametrize(

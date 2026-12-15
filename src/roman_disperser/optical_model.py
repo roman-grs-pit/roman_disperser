@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 from copy import copy
 from matplotlib.colors import Normalize
 from matplotlib.collections import LineCollection
+from numpy.polynomial.polynomial import polyval2d
 from scipy.interpolate import LinearNDInterpolator
 
 from .optical_model_utils import RomanDetectorCoordinates, transform_wl
@@ -15,14 +16,12 @@ from .optical_model_utils import RomanDetectorCoordinates, transform_wl
 class RomanOpticalModel:
     """
     Unit and label system used --
-    SCA: Sensor Chip Assembly (Invid. Detectors); position defined in [pixels]
-    FPA: Focal Plane Assembly; position defined in [deg] from center of the SCA
+    SCA: Sensor Chip Assembly (invid. detectors); position defined in [pixels]
+    FPA: Focal Plane Assembly; position defined in [deg] from SCA0
     MPA: Mosaic Plate Assembly; position defined in [mm]
     """
 
-    def __init__(self, config_file=None, old_format=False):
-
-        self.old_format = old_format
+    def __init__(self, config_file=None):
 
         # Load the specified model file (YAML format)
         self.config_file = config_file
@@ -108,39 +107,70 @@ class RomanOpticalModel:
 
     def get_map_coords(self, xfpa, yfpa, order="1"):
         """
-        Method to return the trace offset location for a given reference pixel
+        Method to return the trace offset location for a given reference source position
         Trace offset location returned defines the "wl_reference" wavelength
         Input: reference position in deg from get_FPA_coords
         Output: trace offset position in mm
         """
-        x = np.atleast_1d(xfpa)[:, np.newaxis] ** np.arange(self.dimen_map["i"])
-        y = np.atleast_1d(yfpa)[:, np.newaxis] ** np.arange(self.dimen_map["j"])
+        ### Polyval2d is more efficient than the einsum approach below
+        xmpa = polyval2d(xfpa, yfpa, self.beam_coeffs[order]["X_ij"])
+        ympa = polyval2d(xfpa, yfpa, self.beam_coeffs[order]["Y_ij"])
 
-        xmpa = np.diagonal(x @ self.beam_coeffs[order]["X_ij"] @ y.T)
-        ympa = np.diagonal(x @ self.beam_coeffs[order]["Y_ij"] @ y.T)
+        ### einsum approach left for reference
+        # x = np.atleast_1d(xfpa)[:, np.newaxis] ** np.arange(self.dimen_map["i"])
+        # y = np.atleast_1d(yfpa)[:, np.newaxis] ** np.arange(self.dimen_map["j"])
+
+        # xmpa = np.einsum("xi,ij,xj->x", x, self.beam_coeffs[order]["X_ij"], y)
+        # ympa = np.einsum("xi,ij,xj->x", x, self.beam_coeffs[order]["Y_ij"], y)
 
         return xmpa, ympa
 
     def get_trace_coeffs(self, xfpa, yfpa, order="1"):
         """
         Method to return the curvature and inverse dispersion soln coefficients
-        for a given trace offset location
-        Input: trace offset location from get_map_coords() and trace length
+        for a given reference source position
+        Input: reference position in deg from get_FPA_coords
         Output: curvature and inverse dispersion soln coefficients
         """
-        x = np.atleast_1d(xfpa)[:, np.newaxis] ** np.arange(self.dimen_crv["j"])
-        y = np.atleast_1d(yfpa)[:, np.newaxis] ** np.arange(self.dimen_crv["k"])
-        crv = np.diagonal(
-            x @ self.beam_coeffs[order]["C_ijk"] @ y.T, axis1=1, axis2=2
+        ### Polyval2d is more efficient than the einsum approach below
+        crv = polyval2d(
+            xfpa, yfpa, np.rollaxis(self.beam_coeffs[order]["C_ijk"], 0, 3)
+        )
+        ids = polyval2d(
+            xfpa, yfpa, np.rollaxis(self.beam_coeffs[order]["D_ijk"], 0, 3)
         )
 
-        x = np.atleast_1d(xfpa)[:, np.newaxis] ** np.arange(self.dimen_ids["j"])
-        y = np.atleast_1d(yfpa)[:, np.newaxis] ** np.arange(self.dimen_ids["k"])
-        ids = np.diagonal(
-            x @ self.beam_coeffs[order]["D_ijk"] @ y.T, axis1=1, axis2=2
-        )
+        ### einsum approach left for reference
+        # x = np.atleast_1d(xfpa)[:, np.newaxis] ** np.arange(self.dimen_crv["j"])
+        # y = np.atleast_1d(yfpa)[:, np.newaxis] ** np.arange(self.dimen_crv["k"])
+        # crv = np.einsum("xj,ijk,xk->ix", x, self.beam_coeffs[order]["C_ijk"], y)
+
+        # x = np.atleast_1d(xfpa)[:, np.newaxis] ** np.arange(self.dimen_ids["j"])
+        # y = np.atleast_1d(yfpa)[:, np.newaxis] ** np.arange(self.dimen_ids["k"])
+        # ids = np.einsum("xj,ijk,xk->ix", x, self.beam_coeffs[order]["D_ijk"], y)
 
         return crv, ids
+
+    def _eval_beam_coeff(self, crv, ids, wl=None):
+        """
+        Evaluates the curvature and wavelength soln coefficients at a given wavelength
+        """
+        # Setup the wavelength array
+        wl = transform_wl(
+            wl=self.wl_grid if wl is None else wl,
+            wl_reference=self.wl_reference,
+            kind=self.wl_transform.lower(),
+        )
+
+        # Get the position along the trace
+        w = wl[:, np.newaxis] ** np.arange(self.dimen_ids["i"])
+        dely = np.einsum("yi,ix->yx", w, ids)
+
+        # Get the curvature along the trace
+        y = dely[:, :, np.newaxis] ** np.arange(self.dimen_crv["i"])
+        delx = np.einsum("yxi,ix->yx", y, crv)
+
+        return delx, dely
 
     def integerize_width(self, width):
         """
@@ -178,16 +208,18 @@ class RomanOpticalModel:
         # Apply transformation soln to get the reference position of the trace
         xmpa, ympa = self.get_map_coords(xfpa=xfpa, yfpa=yfpa, order=order)
 
+        # Transform the reference position of the trace back to pixels w/o distortion
+        xsca_undist, ysca_undist = self.coords.convert_mpa_to_sca(
+            xmpa=xmpa, ympa=ympa, sca=sca, distortion=False
+        )
+
         # Transform the reference position of the trace back to pixels
         xsca, ysca = self.coords.convert_mpa_to_sca(
-            xmpa=xmpa, ympa=ympa, sca=sca
+            xmpa=xmpa, ympa=ympa, sca=sca, distortion=True
         )
 
         # Apply the wavelength and curvature soln to get the trace
-        if not self.old_format:
-            crv, ids = self.get_trace_coeffs(xfpa=xfpa, yfpa=yfpa, order=order)
-        else:
-            crv, ids = self.get_trace_coeffs(xfpa=xmpa, yfpa=xmpa, order=order)
+        crv, ids = self.get_trace_coeffs(xfpa=xfpa, yfpa=yfpa, order=order)
 
         return {
             # Input values
@@ -203,6 +235,7 @@ class RomanOpticalModel:
                 [self.coords.convert_mpa_to_fpa(xmpa=xmpa, ympa=ympa)]
             ).T,
             "ref_trace_mpa": np.array([xmpa, ympa]).T,
+            "ref_trace_sca_undist": np.array([xsca_undist, ysca_undist]).T,
             "ref_trace_sca": np.array([xsca, ysca]).T,
             # Coefficients for the curvature and wavelength soln
             "crv": crv,
@@ -228,47 +261,45 @@ class RomanOpticalModel:
             order=order,
         )
 
-        # Setup the wavelength array
-        wl = transform_wl(
-            wl=self.wl_grid,
-            wl_reference=self.wl_reference,
-            kind=self.wl_transform.lower(),
-        )
+        # Evaluate the curvature and wavelength soln coefficients to get the trace offsets
+        delx, dely = self._eval_beam_coeff(crv=coeff["crv"], ids=coeff["ids"])
 
-        # Get the position along the trace
-        w = wl[:, np.newaxis] ** np.arange(self.dimen_ids["i"])
-        dely = w @ coeff["ids"]
-
-        # Get the curvature along the trace
-        y = dely[:, :, np.newaxis] ** np.arange(self.dimen_crv["i"])
-        delx = np.diagonal(y @ coeff["crv"], axis1=1, axis2=2)
-
-        if self.old_format:
-            delx = delx / self.detmod["plate_scale"]
-            dely = dely / self.detmod["plate_scale"]
-
-        # Populate the relevant trace info
+        # Populate the relevant trace info in MPA coordinates
         coeff["trace_mpa_x"] = (
             coeff["ref_trace_mpa"][:, 0][:, np.newaxis] + delx.T
         )
         coeff["trace_mpa_y"] = (
             coeff["ref_trace_mpa"][:, 1][:, np.newaxis] + dely.T
         )
+
+        # Populate the relevant trace info in FPA coordinates
         coeff["trace_fpa_x"], coeff["trace_fpa_y"] = (
             self.coords.convert_mpa_to_fpa(
                 xmpa=coeff["trace_mpa_x"],
                 ympa=coeff["trace_mpa_y"],
             )
         )
+
+        # Populate the relevant trace info in SCA coordinates w/o distortion
+        coeff["trace_sca_undist_x"], coeff["trace_sca_undist_y"] = (
+            self.coords.convert_mpa_to_sca(
+                xmpa=coeff["trace_mpa_x"],
+                ympa=coeff["trace_mpa_y"],
+                sca=coeff["sca"],
+                distortion=False,
+            )
+        )
+        # Populate the relevant trace info in SCA coordinates with distortion
         coeff["trace_sca_x"], coeff["trace_sca_y"] = (
             self.coords.convert_mpa_to_sca(
                 xmpa=coeff["trace_mpa_x"],
                 ympa=coeff["trace_mpa_y"],
                 sca=coeff["sca"],
+                distortion=True,
             )
         )
 
-        coeff["trace_wvl"] = np.full((width, len(wl)), self.wl_grid)
+        coeff["trace_wvl"] = np.full((width, len(self.wl_grid)), self.wl_grid)
 
         return coeff
 
@@ -307,7 +338,7 @@ class RomanOpticalModel:
         ax.text(
             0.5,
             0.98,
-            f"{self.meta["optical_element"].upper():s}" f" - order {order:s}",
+            f"{self.meta['optical_element'].upper():s} - order {order:s}",
             fontsize=20,
             fontweight=600,
             color="k",
@@ -369,20 +400,21 @@ class RomanOpticalModel:
                 )
 
                 ### Show the trace
-                trace_xy = np.array(
-                    [coeff["trace_mpa_x"], coeff["trace_mpa_y"]]
-                ).T.reshape((-1, 1, 2))
-                trace_seg = np.concatenate(
-                    [trace_xy[:-1], trace_xy[1:]], axis=1
-                )
-                lc = LineCollection(
-                    trace_seg,
-                    cmap=cmap,
-                    norm=norm,
-                    linewidth=3,
-                    zorder=8,
-                )
-                lc.set_array(coeff["trace_wvl"].ravel())
-                ax.add_collection(lc)
+                for i in range(width):
+                    trace_xy = np.array(
+                        [coeff["trace_mpa_x"][i, :], coeff["trace_mpa_y"][i, :]]
+                    ).T.reshape((-1, 1, 2))
+                    trace_seg = np.concatenate(
+                        [trace_xy[:-1], trace_xy[1:]], axis=1
+                    )
+                    lc = LineCollection(
+                        trace_seg,
+                        cmap=cmap,
+                        norm=norm,
+                        linewidth=3,
+                        zorder=8,
+                    )
+                    lc.set_array(coeff["trace_wvl"].ravel())
+                    ax.add_collection(lc)
 
         return fig, ax

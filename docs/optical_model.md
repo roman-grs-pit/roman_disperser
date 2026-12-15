@@ -11,6 +11,10 @@ This document describes the JAX functional implementation of the Roman Space Tel
 - **`fpa_to_mpa(payload, xfpa, yfpa)`**: FPA degrees → MPA (mm)
 - **`mpa_to_fpa(payload, xmpa, ympa)`**: MPA → FPA degrees
 
+### Per-SCA pixel distortion
+
+Optical models that carry `detector_model.chip_distortion`, such as the in-flight model of [GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model), map the pre-flight pixel grid of the model onto the in-flight one, per SCA (`detector_model.distortion` is read as an older name for the same block). Two forms are read by `RomanDetectorCoordinates`: forward and inverse 2D polynomials in the normalised offsets `u = (x - crpix1)/naxis1`, `v = (y - crpix2)/naxis2` (`xdist_ij_coeff`, `ydist_ij_coeff`, `xdist_inv_ij_coeff`, `ydist_inv_ij_coeff`), or an affine map (`Aff_coeff`, `dpx_coeff`); a polynomial without its inverse is refused. `make_sca_payload` adds them to the payload (`dist`), and every SCA pixel position into and out of the functions above, `trace_sca` (both modes), `get_sca_pos_f64` and the `perturbed_sky_to_*` functions is an in-flight (distorted) position; the polynomials are evaluated on the undistorted grid in between. Models without a distortion (v0.8) are unchanged.
+
 ### Sky-to-FPA Coordinate Transforms
 
 These are standalone functions (no payload needed) for converting between sky coordinates and FPA:
@@ -40,7 +44,7 @@ These are standalone functions (no payload needed) for converting between sky co
 
 ## Design Notes
 
-- **No legacy support**: The JAX implementation uses the modern code path only (not `old_format`)
+- **No legacy support**: the class-based model no longer has the `old_format` code path either (coefficients evaluated at MPA positions and offsets divided by the plate scale)
 - **JIT-compatible**: All functions use JAX operations for `jax.jit()` compilation, with one deliberate exception: `get_fpa_pos` (and `sky_to_tangent_offsets`) run on the host in float64 — jit `get_fpa_pos_from_offsets` instead
 - **Batch operations**: Vectorized to handle N points × M wavelengths efficiently
 - **Einstein summation**: Polynomial evaluation uses `jnp.einsum` for optimal performance

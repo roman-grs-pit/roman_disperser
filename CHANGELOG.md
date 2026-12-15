@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Optical models with a per-SCA pixel distortion**
+(`detector_model.chip_distortion`, as in the in-flight model of
+[GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model);
+`detector_model.distortion` is read as an older name) now load and are
+applied everywhere. `RomanOpticalModel` / `RomanDetectorCoordinates` read
+forward and inverse distortion polynomials (or an affine map), and the JAX
+payload carries them: SCA pixel positions into and out of `trace_sca`, the
+SCA/FPA/MPA transforms, `get_sca_pos_f64`, `perturbed_sky_to_sca` and
+`linear_operator.sky_dxy` are in-flight (distorted) positions. Models without
+a distortion (v0.8) give identical results.
+
 **PSF caches target STPSF 2.3.1 and runs need the exact file.** STPSF 2.3.1
 applies the field-dependent Zernikes before the WFI pupil inversion (STPSF
 #196; plain 2.3.0 applied them mirrored); the data package stays
@@ -350,6 +361,12 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- `RomanDetectorCoordinates.calculate_fpa_pos` is the gnomonic projection
+  (it was the flat-sky approximation) and takes `focal_pa` (default 0, an
+  aperture PA; the JAX functions default to `FOCAL_PA_DEG`).
+- The class-based model evaluates its polynomials with `polyval2d` and
+  returns the undistorted trace positions too (`trace_sca_undist_x/_y`);
+  `_eval_beam_coeff` evaluates the trace at any wavelengths.
 - `benchmarks/bench_deposit.py`: the `default` star and galaxy rows now time
   the driver's production defaults (interp deposit, count rebinning
   40 / 4 / 2 A in orders 0 / 1 / 2, star PSF hoist); before, they still timed
@@ -468,6 +485,9 @@ are unaffected by this change.
   45-185 MB; run time and output are unchanged (bit-identical).
 - `.payload_args` of the factory dispersers is now
   `(arrays, static, chunk_size, deposit)`.
+
+### Removed
+- `RomanOpticalModel(old_format=...)` and its code path.
 
 ## [0.16.0] - 2026-10-27
 
