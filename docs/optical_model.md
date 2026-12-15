@@ -2,6 +2,13 @@
 
 This document describes the JAX functional implementation of the Roman Space Telescope grism optical model.
 
+## Provenance of the class-based model
+
+The class-based model that the JAX implementation mirrors and is tested against, `optical_model.py` (`RomanOpticalModel`) and `optical_model_utils.py` (`RomanDetectorCoordinates`), comes from the GDPS optical model, [RomanSpaceTelescope/GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model/tree/main) (package `roman_gdps_optical_model`, by Vihang Mehta, SSC/IPAC). Compared with its `main` branch (commit `96ccd62`, 2026-12-14):
+
+- `optical_model.py` matches GDPS's `optical_model.py`, apart from the module docstring, a plot font weight and two fixes kept here: orders listed without coefficients (e.g. `"m1": null`) get no entry, so asking for one fails by name, and the SCA of a reference position is resolved with `RomanDetectorCoordinates._single_sca`.
+- `optical_model_utils.py` is adapted from an earlier version of GDPS's `optical_model_utils.py`: the same class, method names, coordinate conventions and chip-distortion definitions (`apply_chip_distortion`, `remove_chip_distortion`, the `distortion=` keyword of the `convert_*` methods). Here the distortion is held as normalised polynomials (`distortion_coeffs`, which the JAX payload uses), the affine form is converted to them, and `calculate_fpa_pos` is the gnomonic projection with a `focal_pa` keyword. GDPS's current version differs: its `calculate_fpa_pos` takes a velocity-aberration scale (`va_scale_factor`) and projects with `calc_pointing.sky_to_field`, and its distortion returns NaN more than 1000 px outside the detector. Neither is in this copy.
+
 ## Key Functions
 
 ### Coordinate Transformations

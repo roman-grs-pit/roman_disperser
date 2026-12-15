@@ -1,4 +1,9 @@
-"""Roman Optical Model"""
+"""Roman Optical Model
+
+From the GDPS optical model, https://github.com/RomanSpaceTelescope/GDPS_optical_model
+(roman_gdps_optical_model/optical_model.py, by Vihang Mehta, SSC/IPAC), with
+small fixes; see docs/optical_model.md, "Provenance of the class-based model".
+"""
 
 import yaml
 import numpy as np

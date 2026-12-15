@@ -1,5 +1,10 @@
 """
 Utilities for Roman Optical Model
+
+Adapted from an earlier version of the GDPS optical model's utilities,
+https://github.com/RomanSpaceTelescope/GDPS_optical_model
+(roman_gdps_optical_model/optical_model_utils.py, by Vihang Mehta, SSC/IPAC);
+see docs/optical_model.md, "Provenance of the class-based model".
 """
 
 import warnings
