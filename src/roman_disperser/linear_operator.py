@@ -541,6 +541,10 @@ def sky_dxy(ref, payload, d_xi=0.0, d_eta=0.0, d_ra=0.0, d_dec=0.0,
         x1, y1 = optical_model_jax.fpa_to_sca(payload, ref["xfpa0"] + dx,
                                               ref["yfpa0"] + dy)
         return jnp.stack([x1 - x0, y1 - y0], axis=-1)
+    if "xscau0" in ref:
+        cx, cy = optical_model_jax._distort_change(
+            payload, ref["xscau0"], ref["yscau0"], -k * dx, k * dy)
+        return jnp.stack([cx, cy], axis=-1)
     return jnp.stack([-k * dx, k * dy], axis=-1)
 
 def auto_window(orders, xy, margin=40):
