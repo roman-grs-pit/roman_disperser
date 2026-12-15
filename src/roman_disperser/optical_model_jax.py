@@ -529,13 +529,15 @@ def fpa_to_mpa(payload, xfpa, yfpa):
     return xmpa, ympa
 
 
-# Fixed orientation of the FPA coordinate system relative to the telescope,
-# in degrees East of North. An instrument constant, not a tunable: the total
-# on-sky orientation of the focal plane is (pointing PA + FOCAL_PA_DEG).
+# Default orientation of the FPA coordinate system relative to the pointing
+# PA, in degrees East of North: the total on-sky orientation of the focal
+# plane is (pointing PA + focal_pa). -60 converts a V3 position angle
+# approximately (the exact angle is the WFI_CEN aperture's V3IdlYAngle);
+# pass focal_pa=0 with the aperture's own PA, e.g. from `l2_pointing`.
 FOCAL_PA_DEG = -60.0
 
 
-def get_pa_rotation(pa):
+def get_pa_rotation(pa, focal_pa=FOCAL_PA_DEG):
     """Return 2x2 rotation matrix for a given position angle (JAX version).
 
     Convention note (this construction confuses everyone, including its
@@ -554,11 +556,13 @@ def get_pa_rotation(pa):
 
     Args:
         pa: position angle in degrees, East of North (scalar)
+        focal_pa: orientation of the FPA relative to ``pa`` in degrees
+            (default ``FOCAL_PA_DEG``; 0 for an aperture PA)
 
     Returns:
         2x2 rotation matrix (JAX array)
     """
-    theta = jnp.deg2rad(pa + 180 + FOCAL_PA_DEG)
+    theta = jnp.deg2rad(pa + 180 + focal_pa)
     return jnp.array([
         [jnp.cos(theta), -jnp.sin(theta)],
         [jnp.sin(theta),  jnp.cos(theta)],
@@ -669,7 +673,7 @@ def sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec):
     return np.rad2deg(xi), np.rad2deg(eta)
 
 
-def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
+def get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=FOCAL_PA_DEG):
     """Rotate tangent-plane offsets into FPA coordinates (JAX, jittable).
 
     This is the JAX half of the sky->FPA transform. Its inputs are already
@@ -680,12 +684,13 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
     Args:
         dx, dy: tangent-plane offsets in degrees, from `sky_to_tangent_offsets`
         pointing_pa: position angle in degrees (scalar)
+        focal_pa: FPA orientation relative to ``pointing_pa`` (degrees)
 
     Returns:
         xfpa, yfpa: FPA coordinates in degrees
     """
     xy = jnp.stack([jnp.asarray(dx), jnp.asarray(dy)])  # [2, N]
-    rot_matrix = get_pa_rotation(pa=pointing_pa)
+    rot_matrix = get_pa_rotation(pa=pointing_pa, focal_pa=focal_pa)
     # precision='highest' is mandatory, not stylistic: without it XLA:GPU runs
     # this float32 dot as TF32 (10-bit mantissa) on Ampere and later, which
     # displaced every source in the 2026-07 SSC line-grid package by a median
@@ -703,7 +708,8 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
     return xfpa, yfpa
 
 
-def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
+def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa,
+                focal_pa=FOCAL_PA_DEG):
     """Convert sky coordinates to FPA position.
 
     Thin composition of `sky_to_tangent_offsets` (host, float64) and
@@ -720,12 +726,108 @@ def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
         ra, dec: source coordinates in degrees (1D arrays)
         pointing_ra, pointing_dec: telescope pointing in degrees (scalars)
         pointing_pa: position angle in degrees (scalar)
+        focal_pa: FPA orientation relative to ``pointing_pa`` in degrees
+            (default ``FOCAL_PA_DEG``, for a V3 PA; 0 for the aperture PA
+            of :func:`l2_pointing`)
 
     Returns:
         xfpa, yfpa: FPA coordinates in degrees
     """
     dx, dy = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
-    return get_fpa_pos_from_offsets(dx, dy, pointing_pa)
+    return get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=focal_pa)
+
+
+L2_POINTING_INSTALL = ("pip install "
+                       "git+https://github.com/RomanSpaceTelescope/GDPS_optical_model")
+
+
+def _l2_block(meta, name):
+    """``meta``'s block (or keyword) ``name``, for a datamodel, its ``meta``
+    or a mapping; None if it has none."""
+    for get in (lambda m: getattr(m.meta, name), lambda m: getattr(m, name),
+                lambda m: m[name]):
+        try:
+            return get(meta)
+        except (AttributeError, KeyError, TypeError):
+            continue
+    return None
+
+
+def l2_pointing(meta, va_scale_factor=None):
+    """WFI_CEN pointing of an L2 exposure, as keyword arguments.
+
+    The optical model's FPA is centred on WFI_CEN, so these go to
+    :func:`get_fpa_pos` (and friends) with ``focal_pa=0`` -- no SIAF
+    constants or the approximate ``FOCAL_PA_DEG`` are needed::
+
+        xfpa, yfpa = get_fpa_pos(ra, dec, **l2_pointing(model.meta))
+
+    When the exposure targeted WFI_CEN (``meta.pointing.target_aperture``),
+    its ``target_ra``, ``target_dec`` and ``pa_aperture`` are used: the SDP's
+    pointing of WFI_CEN and its own position angle. Exposures that targeted
+    another aperture record that aperture's pointing instead, so WFI_CEN's
+    is computed from the attitude (``ra_v1``, ``dec_v1``, ``pa_v3``) with
+    ``roman_gdps_optical_model.calc_pointing.wfi_cen_pointing`` (in-flight
+    SIAF WFI_CEN, velocity aberration). That package is an optional
+    dependency, needed only for those exposures.
+
+    Args:
+        meta: an L2 datamodel, its ``meta``, its ``meta.pointing``, or a
+            mapping of the pointing keywords (nested under ``"pointing"``
+            or flat); the attitude path also reads
+            ``calibration_software_version`` and ``velocity_aberration``
+            from a datamodel, its ``meta`` or a nested mapping
+        va_scale_factor: velocity-aberration scale for the attitude path.
+            Default: 1.0 for cal 1.0.x files (their V1 keywords are already
+            de-aberrated), else ``meta.velocity_aberration.scale_factor``
+
+    Returns:
+        dict with ``pointing_ra``, ``pointing_dec``, ``pointing_pa`` (deg)
+        and ``focal_pa`` (0.0)
+
+    Raises:
+        ImportError: the attitude path without ``roman_gdps_optical_model``.
+        ValueError: the attitude path without ``va_scale_factor``, a
+            calibration version or a ``velocity_aberration`` block.
+    """
+    pointing = _l2_block(meta, "pointing")
+    if pointing is None:
+        pointing = meta
+    aperture = str(pointing["target_aperture"])
+    if aperture == "WFI_CEN":
+        return {
+            "pointing_ra": float(pointing["target_ra"]),
+            "pointing_dec": float(pointing["target_dec"]),
+            "pointing_pa": float(pointing["pa_aperture"]),
+            "focal_pa": 0.0,
+        }
+    try:
+        from roman_gdps_optical_model.calc_pointing import wfi_cen_pointing
+    except ImportError as err:
+        raise ImportError(
+            f"target_aperture is {aperture!r}: WFI_CEN's pointing is computed "
+            f"from the attitude with roman_gdps_optical_model "
+            f"({L2_POINTING_INSTALL})") from err
+    if va_scale_factor is None:
+        version = _l2_block(meta, "calibration_software_version")
+        va = _l2_block(meta, "velocity_aberration")
+        if version is not None and str(version).startswith("1.0."):
+            va_scale_factor = 1.0
+        elif va is not None:
+            va_scale_factor = float(va["scale_factor"])
+        else:
+            raise ValueError(
+                f"target_aperture is {aperture!r}: WFI_CEN's pointing from the "
+                f"attitude needs the velocity-aberration scale; pass "
+                f"va_scale_factor= (1.0 for cal 1.0.x files)")
+    c = wfi_cen_pointing(float(pointing["ra_v1"]), float(pointing["dec_v1"]),
+                         float(pointing["pa_v3"]), float(va_scale_factor))
+    return {
+        "pointing_ra": c["target_ra"],
+        "pointing_dec": c["target_dec"],
+        "pointing_pa": c["pa_aperture"],
+        "focal_pa": 0.0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -733,7 +835,8 @@ def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
 # ---------------------------------------------------------------------------
 
 
-def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload):
+def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload,
+                    focal_pa=FOCAL_PA_DEG):
     """Undispersed SCA position of sky sources, float64 on the host.
 
     The production driver used to compute this as ``fpa_to_sca`` of the
@@ -747,7 +850,7 @@ def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload):
         xsca, ysca: float64 NumPy arrays (1-indexed FITS pixels)
     """
     xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
-    theta = np.deg2rad(np.float64(pointing_pa) + 180.0 + FOCAL_PA_DEG)
+    theta = np.deg2rad(np.float64(pointing_pa) + 180.0 + focal_pa)
     c, s = np.cos(theta), np.sin(theta)
     xfpa = -(c * xi - s * eta)
     yfpa = -(s * xi + c * eta)
@@ -780,7 +883,7 @@ def _fpa_to_sca_f64(det, xfpa, yfpa):
 
 
 def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
-                       payload=None):
+                       payload=None, focal_pa=FOCAL_PA_DEG):
     """Host float64 reference for the ``perturbed_sky_to_*`` functions.
 
     Runs the float64 tangent-plane differencing of
@@ -797,6 +900,7 @@ def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
         payload: optional :func:`make_sca_payload` result; adds the nominal
             SCA position (needed by :func:`perturbed_sky_to_sca` for its
             full accuracy)
+        focal_pa: FPA orientation relative to ``pointing_pa`` (degrees)
 
     Returns:
         dict of float32 JAX arrays: ``xi0``, ``eta0``, ``xfpa0``, ``yfpa0``
@@ -805,7 +909,7 @@ def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
     """
     xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
     dec0 = np.deg2rad(np.float64(pointing_dec))
-    theta0 = np.deg2rad(np.float64(pointing_pa) + 180.0 + FOCAL_PA_DEG)
+    theta0 = np.deg2rad(np.float64(pointing_pa) + 180.0 + focal_pa)
     c, s = np.cos(theta0), np.sin(theta0)
     xfpa = -(c * xi - s * eta)
     yfpa = -(s * xi + c * eta)

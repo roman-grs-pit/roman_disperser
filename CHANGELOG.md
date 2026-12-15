@@ -129,6 +129,18 @@ are unaffected by this change.
   of the production path is unchanged. New `tests/test_recompiles.py`.
 
 ### Added
+- `optical_model_jax.l2_pointing(meta)`: the WFI_CEN pointing of an L2
+  exposure, for `get_fpa_pos(..., **l2_pointing(meta))`. Exposures that
+  targeted WFI_CEN give their `target_ra`, `target_dec` and `pa_aperture`;
+  others (e.g. `WFI03_FULL` in calibration programs) are computed from the
+  attitude (`ra_v1`, `dec_v1`, `pa_v3`) and the velocity-aberration scale
+  with `roman_gdps_optical_model.calc_pointing.wfi_cen_pointing`, an optional
+  dependency needed only for them
+  (`pip install git+https://github.com/RomanSpaceTelescope/GDPS_optical_model`).
+- `focal_pa` keyword on `get_pa_rotation`, `get_fpa_pos_from_offsets`,
+  `get_fpa_pos`, `get_sca_pos_f64` and `make_sky_reference` (default
+  `FOCAL_PA_DEG = -60`, unchanged behaviour); `focal_pa=0` takes an aperture
+  PA, such as `l2_pointing`'s.
 - **FITS header cards that say what the products contain**, so ISIM is not
   mistaken for a full-noise image once it travels without romanisim.
   Primary header: `BKGINCL = F` (no sky/zodi background) and `DETEFF = F`
